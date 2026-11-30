@@ -6,17 +6,19 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QObject, QDate, QEvent, QMargins, QTimer
+from PySide6.QtCore import (
+    Qt, QObject, QDate, QDateTime, QEvent, QMargins, QTimer,
+)
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QPalette, QPainter, QShortcut, QKeySequence,
     QStandardItem, QStandardItemModel,
 )
 from PySide6.QtSql import QSqlDatabase, QSqlQuery, QSqlQueryModel
 from PySide6.QtWidgets import (
-    QApplication, QWidget, QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout,
-    QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QHeaderView,
-    QAbstractItemView, QPushButton, QSplitter, QTableView, QTabWidget,
-    QTextEdit, QToolTip, QVBoxLayout, QStyledItemDelegate, QStyle,
+    QApplication, QWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
+    QHeaderView, QAbstractItemView, QPushButton, QSplitter, QTableView,
+    QTabWidget, QTextEdit, QToolTip, QVBoxLayout, QStyledItemDelegate, QStyle,
 )
 from PySide6.QtCharts import (
     QBarCategoryAxis, QBarSeries, QBarSet, QChart, QChartView,
@@ -404,6 +406,49 @@ GROUP BY "TradeDate"
 ORDER BY "TradeDate" DESC
 LIMIT {limit};
 """
+
+# ------------------------- Ctrl+F 查找历史 -------------------------
+FIND_HISTORY_TABLE = "FindHistory"
+FIND_HISTORY_MAX = 30
+
+CREATE_FIND_HISTORY_SQL = """
+CREATE TABLE IF NOT EXISTS "FindHistory" (
+    "StockCode"    TEXT    NOT NULL,
+    "StockName"    TEXT,
+    "LastSearchAt" TEXT    NOT NULL,
+    "SearchCount"  INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY ("StockCode")
+);
+"""
+
+FIND_HISTORY_LOAD_SQL = """
+SELECT "StockCode", "StockName"
+FROM "FindHistory"
+ORDER BY "LastSearchAt" DESC
+LIMIT ?;
+"""
+
+FIND_HISTORY_FIND_SQL = (
+    'SELECT rowid FROM "FindHistory" WHERE '
+    + CODE_NORM.format(col='"StockCode"') + ' = ? LIMIT 1;'
+)
+
+FIND_HISTORY_UPDATE_SQL = """
+UPDATE "FindHistory"
+SET "LastSearchAt" = ?,
+    "SearchCount"  = COALESCE("SearchCount", 0) + 1,
+    "StockName"    = CASE WHEN ? <> '' THEN ? ELSE "StockName" END,
+    "StockCode"    = ?
+WHERE rowid = ?;
+"""
+
+FIND_HISTORY_INSERT_SQL = """
+INSERT OR REPLACE INTO "FindHistory"
+    ("StockCode", "StockName", "LastSearchAt", "SearchCount")
+VALUES (?, ?, ?, 1);
+"""
+
+FIND_HISTORY_CLEAR_SQL = """DELETE FROM "FindHistory";"""
 
 
 # ------------------------- 工具 -------------------------
@@ -956,14 +1001,234 @@ def build_limit_chart(db: QSqlDatabase) -> QChart:
     return chart
 
 
+# ------------------------- Ctrl+F 查找历史（FindHistory 表） -------------------------
+class FindHistoryDB:
+    """FindHistory 表读写：股票代码与名称存同一行。
+
+    - 写入走 owner._ensure_write_db() 的可写连接（与关注名单一致），读走只读连接；
+    - 代码比较统一用 CODE_NORM 归一化，000001 / 000001.SZ / SZ000001 视为同一只；
+    - 已存在则更新 LastSearchAt、SearchCount + 1，必要时补全 StockName。
+    """
+
+    @staticmethod
+    def _write_db(owner):
+        if owner is None:
+            return None
+        ensure = getattr(owner, "_ensure_write_db", None)
+        if not callable(ensure):
+            return None
+        try:
+            return ensure()
+        except Exception:
+            return None
+
+    @staticmethod
+    def ensure_table(db) -> bool:
+        """表已由用户建好；这里仅兜底，保证首次运行也不报错。"""
+        if db is None or not db.isOpen():
+            return False
+        query = QSqlQuery(db)
+        ok = query.exec(CREATE_FIND_HISTORY_SQL)
+        query.finish()
+        return ok
+
+    # ---------- 读 ----------
+    @staticmethod
+    def load(db, limit: int = FIND_HISTORY_MAX) -> list[tuple[str, str]]:
+        if db is None or not db.isOpen():
+            return []
+        try:
+            rows = _query_bound(db, FIND_HISTORY_LOAD_SQL, [int(limit)])
+        except Exception:
+            return []
+
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for r in rows:
+            code = "" if not r or r[0] is None else str(r[0]).strip()
+            name = "" if len(r) < 2 or r[1] is None else str(r[1]).strip()
+            core = _code_core(code)
+            if not code or core in seen:
+                continue
+            seen.add(core)
+            out.append((code, name))
+        return out
+
+    # ---------- 写 ----------
+    @staticmethod
+    def remember(owner, code: str, name: str) -> bool:
+        code = str(code or "").strip()
+        if not code:
+            return False
+        name = str(name or "").strip()
+
+        db = FindHistoryDB._write_db(owner)
+        if db is None:
+            return False
+
+        FindHistoryDB.ensure_table(db)
+
+        stamp = QDateTime.currentDateTime().toString(Qt.DateFormat.ISODateWithMs)
+        core = _code_core(code)
+
+        for attempt in range(3):
+            rowid = None
+            try:
+                rows = _query_bound(db, FIND_HISTORY_FIND_SQL, [core])
+                if rows and rows[0] and rows[0][0] is not None:
+                    rowid = rows[0][0]
+            except Exception:
+                rowid = None
+
+            query = QSqlQuery(db)
+            if rowid is not None:
+                query.prepare(FIND_HISTORY_UPDATE_SQL)
+                query.addBindValue(stamp)
+                query.addBindValue(name)
+                query.addBindValue(name)
+                query.addBindValue(code)
+                query.addBindValue(rowid)
+            else:
+                query.prepare(FIND_HISTORY_INSERT_SQL)
+                query.addBindValue(code)
+                query.addBindValue(name)
+                query.addBindValue(stamp)
+
+            ok = query.exec()
+            err = query.lastError().text()
+            query.finish()
+
+            if ok:
+                return True
+            if not _is_locked_error(err) or attempt == 2:
+                return False
+            time.sleep(0.3)
+
+        return False
+
+    @staticmethod
+    def clear(owner) -> bool:
+        db = FindHistoryDB._write_db(owner)
+        if db is None:
+            return False
+        FindHistoryDB.ensure_table(db)
+
+        query = QSqlQuery(db)
+        ok = query.exec(FIND_HISTORY_CLEAR_SQL)
+        query.finish()
+        return ok
+
+
+# ------------------------- 查找对话框 -------------------------
+class FindDialog(QDialog):
+    """可编辑下拉框（显示“代码  名称”，选中后按代码查找）+ 清空历史。"""
+
+    def __init__(self, history: list[tuple[str, str]], current: str = "",
+                 parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("查找股票")
+        self.resize(460, 170)
+
+        self.combo = QComboBox(self)
+        self.combo.setEditable(True)
+        self.combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.combo.setMaxVisibleItems(20)
+
+        for code, name in history:
+            label = f"{code}  {name}".rstrip()
+            self.combo.addItem(label, code)
+            self.combo.setItemData(
+                self.combo.count() - 1,
+                f"{code} {name}".strip(),
+                Qt.ItemDataRole.ToolTipRole)
+
+        self.combo.setCurrentText(current or "")
+        if self.combo.lineEdit() is not None:
+            self.combo.lineEdit().setPlaceholderText(
+                "输入股票代码或名称；也可下拉选择最近查过的股票")
+            self.combo.lineEdit().selectAll()
+
+        self.combo.activated.connect(self._on_activated)
+
+        self.btn_clear = QPushButton("清空历史", self)
+        self.btn_clear.setEnabled(self.combo.count() > 0)
+        self.btn_clear.setToolTip(
+            f"清空 {FIND_HISTORY_TABLE} 表（当前 {self.combo.count()} 条）")
+        self.btn_clear.clicked.connect(self._on_clear)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("查找")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        tip = QLabel(
+            "提示：选中历史项后按 Enter 直接查找；再次查找同一只股票会跳到下一个匹配行。",
+            self)
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#666;")
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.btn_clear)
+        row.addStretch(1)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.addWidget(QLabel("股票代码或名称：", self))
+        layout.addWidget(self.combo)
+        layout.addLayout(row)
+        layout.addWidget(tip)
+        layout.addWidget(buttons)
+
+        self.combo.setFocus()
+
+    def _on_activated(self, index: int):
+        code = self.combo.itemData(index, Qt.ItemDataRole.UserRole)
+        if not code:
+            return
+        blocked = self.combo.blockSignals(True)
+        self.combo.setCurrentText(str(code))
+        self.combo.blockSignals(blocked)
+
+    def _on_clear(self):
+        answer = QMessageBox.question(
+            self, "清空查找历史",
+            f"确定要清空 {FIND_HISTORY_TABLE} 表中的全部记录吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        FindHistoryDB.clear(self.parent())
+        self.combo.clear()
+        self.btn_clear.setEnabled(False)
+        self.combo.setFocus()
+
+    def term(self) -> str:
+        text = self.combo.currentText().strip()
+        index = self.combo.currentIndex()
+        if index >= 0 and text == self.combo.itemText(index):
+            code = self.combo.itemData(index, Qt.ItemDataRole.UserRole)
+            if code:
+                return str(code)
+        return text
+
+
 # ------------------------- Ctrl+F 查找 -------------------------
 class TableFinder(QObject):
     HIGHLIGHT_BG = "#1565C0"
     HIGHLIGHT_FG = "#FFFFFF"
 
-    def __init__(self, view: QTableView, parent=None):
-        super().__init__(view if parent is None else parent)
+    def __init__(self, view: QTableView, owner=None):
+        super().__init__(view if owner is None else owner)
         self.view = view
+        self.owner = owner
         self.term = ""
         self.matches: list[int] = []
         self.index = -1
@@ -975,14 +1240,22 @@ class TableFinder(QObject):
                          QColor(self.HIGHLIGHT_FG))
         view.setPalette(pal)
 
+    # ---------- 入口 ----------
     def run(self, parent_widget):
-        text, ok = QInputDialog.getText(
-            parent_widget, "查找股票", "股票代码或名称：",
-            QLineEdit.EchoMode.Normal, self.term)
-        if not ok:
+        history = FindHistoryDB.load(self._db())
+        dlg = FindDialog(history, self.term, parent_widget)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
-        term = text.strip()
+        term = dlg.term()
+        if not term:
+            return
+
+        self.search(term)
+
+    def search(self, term: str):
+        """按 term 查找；与上次相同且已有结果时跳到下一个匹配。"""
+        term = str(term).strip()
         if not term:
             return
 
@@ -999,8 +1272,35 @@ class TableFinder(QObject):
 
         self.index = 0
         self._goto(self.matches[0])
+        self._remember_row(self.matches[0])
         self._notify()
 
+    # ---------- 历史 ----------
+    def _db(self):
+        return getattr(self.owner, "db", None) if self.owner is not None else None
+
+    def _remember_row(self, row: int):
+        """把命中的股票（代码 + 名称）写入 FindHistory。"""
+        model = self.view.model()
+        if model is None or row < 0:
+            return
+
+        code_col = self._column(CODE_COL_TITLE)
+        if code_col < 0:
+            return
+        code = model.index(row, code_col).data()
+        if code is None:
+            return
+
+        name = ""
+        name_col = self._column(NAME_COL_TITLE)
+        if name_col >= 0:
+            value = model.index(row, name_col).data()
+            name = "" if value is None else str(value)
+
+        FindHistoryDB.remember(self.owner, str(code), name)
+
+    # ---------- 查找 ----------
     def refresh(self):
         if not self.term:
             return
@@ -3424,6 +3724,7 @@ class Widget(QWidget):
         self._flow_cache: dict[str, tuple] = {}
 
         self._init_db()
+        self._ensure_find_history_table()
 
         if self.db is not None and self.db.isOpen():
             self._reload_focused_codes()
@@ -3463,6 +3764,17 @@ class Widget(QWidget):
                 self, "数据库打不开",
                 f"{DB_PATH}\n\n{self.db.lastError().text()}",
             )
+
+    def _ensure_find_history_table(self):
+        """FindHistory 表已由用户创建；这里只做兜底，保证缺失时也能正常工作。"""
+        if self.db is None or not self.db.isOpen():
+            return
+        try:
+            db = self._ensure_write_db()
+            if db is not None:
+                FindHistoryDB.ensure_table(db)
+        except Exception:
+            pass
 
     def _ensure_write_db(self):
         if self.write_db is not None and self.write_db.isOpen():
