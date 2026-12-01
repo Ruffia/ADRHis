@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
     QHeaderView, QAbstractItemView, QPushButton, QSplitter, QTableView,
-    QTabWidget, QTextEdit, QToolTip, QVBoxLayout, QStyledItemDelegate, QStyle,
+    QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolTip,
+    QVBoxLayout, QStyledItemDelegate, QStyle,
 )
 from PySide6.QtCharts import (
     QBarCategoryAxis, QBarSeries, QBarSet, QChart, QChartView,
@@ -64,6 +65,9 @@ REALTIME_BTN_NAME = "m_btnRefresh"
 REALTIME_TABLE = "IndividuaRealTimeFundFlow_MainForce"
 REALTIME_CODE_TITLE = "股票代码"
 REALTIME_NAME_TITLE = "股票名称"
+REALTIME_SOURCE_COL = "Source"            # 数据来源：FocusStock / Drop2LimitFocusStock …
+REALTIME_SOURCE_TITLE = "来源"
+REALTIME_SOURCE_SEP = "，"                # 多张来源表拼接/解析用（全角逗号）
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
 
 # IndividualFundFlow（外层页签 + 四个子页签）
@@ -422,7 +426,7 @@ CREATE TABLE IF NOT EXISTS "FindHistory" (
 """
 
 FIND_HISTORY_LOAD_SQL = """
-SELECT "StockCode", "StockName"
+SELECT "StockCode", "StockName", "SearchCount", "LastSearchAt"
 FROM "FindHistory"
 ORDER BY "LastSearchAt" DESC
 LIMIT ?;
@@ -533,7 +537,7 @@ def _table_columns(db: QSqlDatabase, table: str) -> list[str]:
 
 
 def _inspect_realtime_table(db: QSqlDatabase):
-    """探测实时表的日期列 / 代码列 / 名称列 / 全部 T#### 时间列。"""
+    """探测实时表的日期列 / 代码列 / 名称列 / 来源列（Source） / 全部 T#### 时间列。"""
     cols = _table_columns(db, REALTIME_TABLE)
     if not cols:
         return None
@@ -552,16 +556,20 @@ def _inspect_realtime_table(db: QSqlDatabase):
     code_col = pick("StockCode", "Code") or next(
         (c for c in cols if c not in times and c != date_col), None)
     name_col = pick("StockName", "Name")
+    source_col = pick(REALTIME_SOURCE_COL, "SourceType", "From") or next(
+        (c for c in cols if "source" in c.lower()), None)
 
     if name_col is None:
         rest = [c for c in cols
-                if c not in times and c not in (date_col, code_col)]
+                if c not in times
+                and c not in (date_col, code_col, source_col)]
         name_col = rest[0] if rest else None
 
     return {
         "date": date_col,
         "code": code_col,
         "name": name_col,
+        "source": source_col,
         "times": times,
         "all": cols,
     }
@@ -1034,7 +1042,8 @@ class FindHistoryDB:
 
     # ---------- 读 ----------
     @staticmethod
-    def load(db, limit: int = FIND_HISTORY_MAX) -> list[tuple[str, str]]:
+    def load(db, limit: int = FIND_HISTORY_MAX) -> list[tuple[str, str, int, str]]:
+        """返回 [(代码, 名称, 查找次数, 最近查找时间), ...]，最近查找在前。"""
         if db is None or not db.isOpen():
             return []
         try:
@@ -1042,16 +1051,22 @@ class FindHistoryDB:
         except Exception:
             return []
 
-        out: list[tuple[str, str]] = []
+        out: list[tuple[str, str, int, str]] = []
         seen: set[str] = set()
         for r in rows:
             code = "" if not r or r[0] is None else str(r[0]).strip()
             name = "" if len(r) < 2 or r[1] is None else str(r[1]).strip()
+            try:
+                count = int(r[2]) if len(r) > 2 and r[2] is not None else 0
+            except (TypeError, ValueError):
+                count = 0
+            stamp = "" if len(r) < 4 or r[3] is None else str(r[3]).strip()
+
             core = _code_core(code)
             if not code or core in seen:
                 continue
             seen.add(core)
-            out.append((code, name))
+            out.append((code, name, count, stamp))
         return out
 
     # ---------- 写 ----------
@@ -1121,40 +1136,77 @@ class FindHistoryDB:
 
 # ------------------------- 查找对话框 -------------------------
 class FindDialog(QDialog):
-    """可编辑下拉框（显示“代码  名称”，选中后按代码查找）+ 清空历史。"""
+    """查找框：上方输入代码/名称，下方列出 FindHistory 的代码、名称、次数、时间。
 
-    def __init__(self, history: list[tuple[str, str]], current: str = "",
-                 parent=None):
+    - 双击某行 → 直接按该股票代码查找；
+    - 单击某行 → 代码填入输入框，名称在表格里可见；
+    - 输入代码或名称后按 Enter / 点“查找” → 按输入内容查找。
+    """
+
+    COL_CODE, COL_NAME, COL_COUNT, COL_LAST = 0, 1, 2, 3
+
+    def __init__(self, history: list[tuple[str, str, int, str]],
+                 current: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle("查找股票")
-        self.resize(460, 170)
+        self.resize(580, 440)
 
-        self.combo = QComboBox(self)
-        self.combo.setEditable(True)
-        self.combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.combo.setMaxVisibleItems(20)
+        # ---------- 输入区 ----------
+        self.edit = QLineEdit(self)
+        self.edit.setPlaceholderText("输入股票代码或名称，按 Enter 查找")
+        self.edit.setText(current or "")
+        self.edit.returnPressed.connect(self._accept_typed)
+        self.edit.textChanged.connect(self._on_text_changed)
 
-        for code, name in history:
-            label = f"{code}  {name}".rstrip()
-            self.combo.addItem(label, code)
-            self.combo.setItemData(
-                self.combo.count() - 1,
-                f"{code} {name}".strip(),
-                Qt.ItemDataRole.ToolTipRole)
+        self.lbl_selected = QLabel("", self)
+        self.lbl_selected.setStyleSheet("color:#1565C0; padding:1px 0;")
+        self.lbl_selected.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
 
-        self.combo.setCurrentText(current or "")
-        if self.combo.lineEdit() is not None:
-            self.combo.lineEdit().setPlaceholderText(
-                "输入股票代码或名称；也可下拉选择最近查过的股票")
-            self.combo.lineEdit().selectAll()
+        # ---------- 历史表格 ----------
+        self.table = QTableWidget(0, 4, self)
+        self.table.setHorizontalHeaderLabels(
+            ["股票代码", "股票名称", "查找次数", "最近查找"])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(26)
+        self.table.setShowGrid(False)
 
-        self.combo.activated.connect(self._on_activated)
+        header = self.table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.setHighlightSections(False)
+        header.setSectionResizeMode(self.COL_CODE, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(self.COL_NAME, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(self.COL_COUNT, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(self.COL_LAST, QHeaderView.ResizeMode.ResizeToContents)
 
+        self.table.itemSelectionChanged.connect(self._on_row_selected)
+        self.table.itemClicked.connect(self._on_row_clicked)
+        self.table.itemDoubleClicked.connect(self._on_row_double_clicked)
+
+        self.history = list(history)
+        self._suppress_selection = True
+        self._typing_select = False
+        self._fill_table(self.history)
+        self._suppress_selection = False
+        self._apply_current(current or "")
+
+        # ---------- 按钮 ----------
         self.btn_clear = QPushButton("清空历史", self)
-        self.btn_clear.setEnabled(self.combo.count() > 0)
+        self.btn_clear.setEnabled(bool(self.history))
         self.btn_clear.setToolTip(
-            f"清空 {FIND_HISTORY_TABLE} 表（当前 {self.combo.count()} 条）")
+            f"清空 {FIND_HISTORY_TABLE} 表（当前 {len(self.history)} 条）")
         self.btn_clear.clicked.connect(self._on_clear)
+
+        hint = QLabel(
+            "输入框会显示“代码 名称”，查找时自动只取代码；也可只输入名称。\n"
+            "双击历史行可直接查找；输入框留空时，按“查找”会使用当前选中的股票。",
+            self)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#666;")
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -1163,37 +1215,225 @@ class FindDialog(QDialog):
         )
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("查找")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        buttons.accepted.connect(self.accept)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).clicked.connect(
+            self._accept_typed)
         buttons.rejected.connect(self.reject)
 
-        tip = QLabel(
-            "提示：选中历史项后按 Enter 直接查找；再次查找同一只股票会跳到下一个匹配行。",
-            self)
-        tip.setWordWrap(True)
-        tip.setStyleSheet("color:#666;")
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(self.btn_clear)
-        row.addStretch(1)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.addWidget(self.btn_clear)
+        bottom.addStretch(1)
+        bottom.addWidget(buttons)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.addWidget(QLabel("股票代码或名称：", self))
-        layout.addWidget(self.combo)
-        layout.addLayout(row)
-        layout.addWidget(tip)
-        layout.addWidget(buttons)
+        layout.addWidget(self.edit)
+        layout.addWidget(self.lbl_selected)
+        layout.addWidget(QLabel(
+            f"最近查找记录（{FIND_HISTORY_TABLE}，最多 {FIND_HISTORY_MAX} 条）：", self))
+        layout.addWidget(self.table, 1)
+        layout.addWidget(hint)
+        layout.addLayout(bottom)
 
-        self.combo.setFocus()
+        self.edit.setFocus()
+        self.edit.selectAll()
 
-    def _on_activated(self, index: int):
-        code = self.combo.itemData(index, Qt.ItemDataRole.UserRole)
+    # ---------- 表格填充 ----------
+    @staticmethod
+    def _format_stamp(stamp: str) -> str:
+        text = str(stamp or "").strip()
+        if not text:
+            return ""
+        # 2026-12-01T11:01:23.456 → 2026-12-01 11:01
+        return text.replace("T", " ")[:16]
+
+    def _fill_table(self, history: list[tuple[str, str, int, str]]):
+        self.table.setRowCount(0)
+        for code, name, count, stamp in history:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+
+            item_code = QTableWidgetItem(str(code))
+            item_code.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            item_code.setToolTip(str(code))
+            self.table.setItem(row, self.COL_CODE, item_code)
+
+            item_name = QTableWidgetItem(str(name))
+            item_name.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            item_name.setToolTip(str(name))
+            self.table.setItem(row, self.COL_NAME, item_name)
+
+            item_count = QTableWidgetItem(str(int(count)))
+            item_count.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(row, self.COL_COUNT, item_count)
+
+            item_last = QTableWidgetItem(self._format_stamp(stamp))
+            item_last.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(row, self.COL_LAST, item_last)
+
+        if self.table.rowCount() > 0:
+            self.table.selectRow(0)
+        self._update_selected_label()
+
+    # ---------- 行操作 ----------
+    def _row_code(self, row: int) -> str:
+        if row < 0 or row >= self.table.rowCount():
+            return ""
+        item = self.table.item(row, self.COL_CODE)
+        return "" if item is None else item.text().strip()
+
+    def _current_row_code(self) -> str:
+        return self._row_code(self.table.currentRow())
+
+    def _current_row_name(self) -> str:
+        row = self.table.currentRow()
+        if row < 0:
+            return ""
+        item = self.table.item(row, self.COL_NAME)
+        return "" if item is None else item.text().strip()
+
+    def _update_selected_label(self):
+        code = self._current_row_code()
+        name = self._current_row_name()
+        if code:
+            text = f"当前选中：{code} {name}".rstrip()
+        else:
+            text = ""
+        self.lbl_selected.setText(text)
+
+    @staticmethod
+    def _code_name_text(code: str, name: str) -> str:
+        code = str(code or "").strip()
+        name = str(name or "").strip()
+        return f"{code} {name}".strip()
+
+    @staticmethod
+    def _split_code_name(text: str) -> tuple[str, str]:
+        """把 "000001 平安银行" 拆成 ("000001", "平安银行")。
+
+        首段不像股票代码（数字不足 5 位）时返回 ("", 原文)，表示按名称/原文查找。
+        """
+        raw = str(text or "").strip()
+        if not raw:
+            return "", ""
+        parts = raw.split(None, 1)
+        head = parts[0]
+        tail = parts[1].strip() if len(parts) > 1 else ""
+        digits = "".join(ch for ch in head if ch.isdigit())
+        if len(digits) >= 5:
+            return head, tail
+        return "", raw
+
+    def _row_name(self, row: int) -> str:
+        if row < 0 or row >= self.table.rowCount():
+            return ""
+        item = self.table.item(row, self.COL_NAME)
+        return "" if item is None else item.text().strip()
+
+    def _set_edit_text(self, text: str):
+        blocked = self.edit.blockSignals(True)
+        self.edit.setText(text)
+        self.edit.blockSignals(blocked)
+
+    def _on_row_selected(self):
+        if getattr(self, "_suppress_selection", False):
+            return
+        code = self._current_row_code()
+        if (code
+                and not getattr(self, "_typing_select", False)
+                and not self.edit.hasFocus()):
+            self._set_edit_text(
+                self._code_name_text(code, self._current_row_name()))
+        self._update_selected_label()
+
+    def _find_row(self, text: str):
+        """按“代码前缀 / 名称包含 / 代码+名称前缀”在历史里定位，返回行号或 None。"""
+        raw = str(text or "").strip().lower()
+        if not raw:
+            return None
+
+        code_part, _name_part = self._split_code_name(raw)
+        code_key = code_part.lower()
+
+        for row in range(self.table.rowCount()):
+            code = self._row_code(row)
+            name = self._row_name(row)
+            combined = self._code_name_text(code, name).lower()
+            if (code_key and code.lower().startswith(code_key)) \
+                    or combined.startswith(raw) \
+                    or raw in name.lower():
+                return row
+        return None
+
+    def _select_by_text(self, text: str) -> bool:
+        if not hasattr(self, "table"):
+            return False
+
+        row = self._find_row(text)
+        if row is None:
+            return False
+
+        previous = getattr(self, "_typing_select", False)
+        self._typing_select = True
+        try:
+            self.table.selectRow(row)
+            self.table.scrollToItem(
+                self.table.item(row, self.COL_CODE),
+                QAbstractItemView.ScrollHint.PositionAtCenter)
+        finally:
+            self._typing_select = previous
+
+        self._update_selected_label()
+        return True
+
+    def _apply_current(self, text: str):
+        """打开对话框时回填上次查找词；能在历史里找到就显示“代码 名称”。"""
+        row = self._find_row(text or "")
+        if row is None:
+            self._set_edit_text(str(text or "").strip())
+            return
+
+        code = self._row_code(row)
+        name = self._row_name(row)
+        self._set_edit_text(self._code_name_text(code, name))
+
+        previous = self._suppress_selection
+        self._suppress_selection = True
+        try:
+            self.table.selectRow(row)
+            self.table.scrollToItem(
+                self.table.item(row, self.COL_CODE),
+                QAbstractItemView.ScrollHint.PositionAtCenter)
+        finally:
+            self._suppress_selection = previous
+
+        self._update_selected_label()
+
+    def _on_row_clicked(self, _item):
+        code = self._current_row_code()
         if not code:
             return
-        blocked = self.combo.blockSignals(True)
-        self.combo.setCurrentText(str(code))
-        self.combo.blockSignals(blocked)
+        self._set_edit_text(
+            self._code_name_text(code, self._current_row_name()))
+        self._update_selected_label()
+
+    def _on_row_double_clicked(self, _item):
+        code = self._current_row_code()
+        if not code:
+            return
+        self._set_edit_text(
+            self._code_name_text(code, self._current_row_name()))
+        self.accept()
+
+    def _on_text_changed(self, text: str):
+        """输入时在历史里匹配并定位到对应行（不覆盖正在输入的内容）。"""
+        self._select_by_text(text)
+
+    # ---------- 按钮 ----------
+    def _accept_typed(self):
+        if self.term():
+            self.accept()
 
     def _on_clear(self):
         answer = QMessageBox.question(
@@ -1206,18 +1446,25 @@ class FindDialog(QDialog):
             return
 
         FindHistoryDB.clear(self.parent())
-        self.combo.clear()
+        self.history = []
+        self.table.setRowCount(0)
+        self.lbl_selected.setText("")
         self.btn_clear.setEnabled(False)
-        self.combo.setFocus()
+        self.edit.setFocus()
 
+    # ---------- 结果 ----------
     def term(self) -> str:
-        text = self.combo.currentText().strip()
-        index = self.combo.currentIndex()
-        if index >= 0 and text == self.combo.itemText(index):
-            code = self.combo.itemData(index, Qt.ItemDataRole.UserRole)
-            if code:
-                return str(code)
-        return text
+        """输入框可能形如“000001 平安银行”，查找时只取代码。
+
+        - "000001" / "000001.SZ" / "SZ000001" → 代码
+        - "000001 平安银行"                    → "000001"
+        - "平安银行"                           → 名称（按原样查找）
+        """
+        text = self.edit.text().strip()
+        if not text:
+            return self._current_row_code()
+        code, _name = self._split_code_name(text)
+        return code or text
 
 
 # ------------------------- Ctrl+F 查找 -------------------------
@@ -1294,6 +1541,14 @@ class TableFinder(QObject):
 
         name = ""
         name_col = self._column(NAME_COL_TITLE)
+        if name_col < 0:
+            name_col = self._column(REALTIME_NAME_TITLE)
+        if name_col < 0:
+            for col in range(model.columnCount()):
+                title = str(model.headerData(col, Qt.Orientation.Horizontal) or "")
+                if "名称" in title:
+                    name_col = col
+                    break
         if name_col >= 0:
             value = model.index(row, name_col).data()
             name = "" if value is None else str(value)
@@ -1323,6 +1578,23 @@ class TableFinder(QObject):
                 return col
         return -1
 
+    def _name_column(self) -> int:
+        """名称列：优先“名称”，再试“股票名称”，最后取任意含“名称”的列。"""
+        col = self._column(NAME_COL_TITLE)
+        if col >= 0:
+            return col
+        col = self._column(REALTIME_NAME_TITLE)
+        if col >= 0:
+            return col
+        model = self.view.model()
+        if model is None:
+            return -1
+        for c in range(model.columnCount()):
+            title = str(model.headerData(c, Qt.Orientation.Horizontal) or "")
+            if "名称" in title:
+                return c
+        return -1
+
     def _collect(self):
         self.matches = []
         model = self.view.model()
@@ -1331,7 +1603,7 @@ class TableFinder(QObject):
 
         text = self.term.lower()
         code_col = self._column(CODE_COL_TITLE)
-        name_col = self._column(NAME_COL_TITLE)
+        name_col = self._name_column()
         cols = [c for c in (code_col, name_col) if c >= 0]
         if not cols:
             cols = list(range(model.columnCount()))
@@ -1434,13 +1706,15 @@ class ThresholdColorDelegate(QStyledItemDelegate):
 
 
 class RealTimeFlowDelegate(ThresholdColorDelegate):
-    """实时资金流：代码 / 名称两列之后的数值列按正负着色（自动跳过名称列）。"""
+    """实时资金流：代码 / 名称 / 来源之后的数值列按正负着色。"""
+
+    SKIP_TITLES = (REALTIME_CODE_TITLE, REALTIME_NAME_TITLE, REALTIME_SOURCE_TITLE)
 
     def _first_data_column(self, model) -> int:
         for col in range(model.columnCount()):
             title = str(model.headerData(
                 col, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
-            if title in (REALTIME_CODE_TITLE, REALTIME_NAME_TITLE):
+            if title in self.SKIP_TITLES:
                 continue
             return col
         return model.columnCount()
@@ -1637,6 +1911,7 @@ class RealTimeHistoryDialog(QDialog):
         self.meta = meta if meta is not None else _inspect_realtime_table(db)
         self.times: list[str] = list(self.meta.get("times") or []) if self.meta else []
         self.records: list[tuple] = []
+        self.has_source = False
         self._fitted = False
 
         self.setWindowTitle(
@@ -1684,6 +1959,7 @@ class RealTimeHistoryDialog(QDialog):
         date_col = meta["date"]
         code_col = meta["code"]
         name_col = meta["name"]
+        source_col = meta.get("source")
         if not date_col:
             self.status.setText(f"{REALTIME_TABLE} 中没有日期列")
             return
@@ -1691,6 +1967,8 @@ class RealTimeHistoryDialog(QDialog):
         select_cols = [date_col, code_col]
         if name_col:
             select_cols.append(name_col)
+        if source_col:
+            select_cols.append(source_col)
         select_cols += self.times
 
         where = CODE_NORM.format(col='"%s"' % code_col)
@@ -1712,7 +1990,9 @@ class RealTimeHistoryDialog(QDialog):
             return
 
         has_name = name_col is not None
-        time_start = 2 + (1 if has_name else 0)
+        has_source = source_col is not None
+        time_start = 2 + (1 if has_name else 0) + (1 if has_source else 0)
+        self.has_source = has_source
 
         records = []
         for r in rows:
@@ -1729,6 +2009,8 @@ class RealTimeHistoryDialog(QDialog):
                 str(r[0])[:10] if r[0] is not None else "",
                 r[1] if len(r) > 1 else self.code,
                 (r[2] if has_name and len(r) > 2 else "") or "",
+                (r[3] if (has_name and has_source and len(r) > 3)
+                 else (r[2] if (has_source and not has_name and len(r) > 2) else "")) or "",
                 values,
             ))
 
@@ -1744,7 +2026,11 @@ class RealTimeHistoryDialog(QDialog):
             self.status.setText("没有可显示的时间列")
             return
 
+        has_source = bool(getattr(self, "has_source", False))
+
         headers = ["交易日", "股票代码", "股票名称"]
+        if has_source:
+            headers.append(REALTIME_SOURCE_TITLE)
         if delta:
             headers.append(self.times[0])
             headers += ["%s-%s" % (self.times[i], self.times[i - 1])
@@ -1756,8 +2042,10 @@ class RealTimeHistoryDialog(QDialog):
         self.model.setColumnCount(len(headers))
         self.model.setHorizontalHeaderLabels(headers)
 
-        for date, code, name, values in self.records:
+        for date, code, name, source, values in self.records:
             cells = [date, code, name]
+            if has_source:
+                cells.append(source)
             if delta:
                 last = None
                 for cur in values:
@@ -1791,7 +2079,7 @@ class RealTimeHistoryDialog(QDialog):
         skipped_note = ""
         if self.records:
             starts = []
-            for _d, _c, _n, values in self.records:
+            for _d, _c, _n, _s, values in self.records:
                 idx = next((i for i, v in enumerate(values) if v is not None), None)
                 if idx is not None:
                     starts.append(idx)
@@ -1809,7 +2097,7 @@ class RealTimeHistoryDialog(QDialog):
     def _refit(self):
         if self.model.columnCount() == 0:
             return
-        fit_view_to_width(self.view, min_col=70, max_col=150)
+        fit_view_to_width(self.view, min_col=70, max_col=200)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1826,7 +2114,7 @@ class RealTimeHistoryDialog(QDialog):
 class RealTimeFlowPanel(QObject):
     """IndividuaRealTimeFundFlow_MainForce 透视：
 
-       股票代码 | 股票名称 | <起点时点>(累计值) | <下一时点>-<起点> | ...
+       股票代码 | 股票名称 | 来源 | <起点时点>(累计值) | <下一时点>-<起点> | ...
     """
 
     def __init__(self, view: QTableView, button, db: QSqlDatabase,
@@ -1920,10 +2208,13 @@ class RealTimeFlowPanel(QObject):
 
         times = meta["times"]
         has_name = meta["name"] is not None
+        has_source = meta.get("source") is not None
 
         select_cols = [meta["code"]]
         if has_name:
             select_cols.append(meta["name"])
+        if has_source:
+            select_cols.append(meta["source"])
         select_cols += times
 
         sql = 'SELECT %s FROM "%s" WHERE "%s" = ?' % (
@@ -1940,8 +2231,11 @@ class RealTimeFlowPanel(QObject):
             self.view.setToolTip(f"查询实时资金流失败：{exc}")
             return
 
-        # 先解析成 (代码, 名称, [各时点原始值])
-        time_start = 1 + (1 if has_name else 0)
+        # 先解析成 (代码, 名称, 来源, [各时点原始值])
+        time_start = 1 + (1 if has_name else 0) + (1 if has_source else 0)
+        name_idx = 1 if has_name else -1
+        source_idx = (1 + (1 if has_name else 0)) if has_source else -1
+
         raw_rows: list[tuple] = []
         for r in rows:
             values = []
@@ -1954,12 +2248,13 @@ class RealTimeFlowPanel(QObject):
                     values.append(None)
             raw_rows.append((
                 r[0],
-                (r[1] if has_name and len(r) > 1 else "") or "",
+                (r[name_idx] if 0 <= name_idx < len(r) else "") or "",
+                (r[source_idx] if 0 <= source_idx < len(r) else "") or "",
                 values,
             ))
 
         # 起点：最早有数据的时点（T0945 没数据就自动退到 T1000 / T1015 …）
-        start = _first_observed_index([v for (_c, _n, v) in raw_rows])
+        start = _first_observed_index([v for (_c, _n, _s, v) in raw_rows])
         used_times = list(times[start:]) or list(times)
         if not used_times:
             start = 0
@@ -1968,15 +2263,19 @@ class RealTimeFlowPanel(QObject):
         headers = [REALTIME_CODE_TITLE]
         if has_name:
             headers.append(REALTIME_NAME_TITLE)
+        if has_source:
+            headers.append(REALTIME_SOURCE_TITLE)
         headers.append(used_times[0])
         for i in range(1, len(used_times)):
             headers.append("%s-%s" % (used_times[i], used_times[i - 1]))
 
         data = []
-        for code, name, values in raw_rows:
+        for code, name, source, values in raw_rows:
             cells = [code]
             if has_name:
                 cells.append(name)
+            if has_source:
+                cells.append(source)
 
             last = None
             for cur in values[start: start + len(used_times)]:
@@ -2009,6 +2308,7 @@ class RealTimeFlowPanel(QObject):
             f"起点 {self.base_time} 显示累计值{skip_note}，"
             f"其后 {max(len(used_times) - 1, 0)} 列为相邻时点变化量（Delta）；"
             f"某行若前面时点缺数据，该行第一个有值的列显示累计值；"
+            f"“{REALTIME_SOURCE_TITLE}”列 = 该股票被哪些关注表收录；"
             f"右键可查看资金流向或实时流向历史")
 
     def _render(self, headers: list[str], rows: list[tuple]):
@@ -2019,14 +2319,19 @@ class RealTimeFlowPanel(QObject):
         else:
             self.model.setColumnCount(0)
 
+        source_col = (headers.index(REALTIME_SOURCE_TITLE)
+                      if REALTIME_SOURCE_TITLE in headers else -1)
+
         for row in rows:
             items = []
-            for value in row:
+            for col, value in enumerate(row):
                 item = QStandardItem()
                 if value is not None:
                     item.setData(value, Qt.ItemDataRole.DisplayRole)
                 item.setEditable(False)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col == source_col and value:
+                    item.setToolTip(str(value))
                 items.append(item)
             if items:
                 self.model.appendRow(items)
@@ -2048,6 +2353,19 @@ class RealTimeFlowPanel(QObject):
                 name = model.index(row, 1).data() or ""
 
         return ("" if code is None else str(code)), ("" if name is None else str(name))
+
+    def _row_source(self, row: int) -> str:
+        """读取当前行“来源”列的文本。"""
+        model = self.model
+        if row < 0 or model.columnCount() == 0:
+            return ""
+        for col in range(model.columnCount()):
+            title = str(model.headerData(
+                col, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
+            if title == REALTIME_SOURCE_TITLE:
+                value = model.index(row, col).data()
+                return "" if value is None else str(value)
+        return ""
 
     def _show_context_menu(self, pos):
         index = self.view.indexAt(pos)
@@ -2071,6 +2389,23 @@ class RealTimeFlowPanel(QObject):
         act_history.setData("history")
         act_history.setEnabled(owner is not None)
 
+        menu.addSeparator()
+
+        act_source = menu.addAction("按关注表重算来源（Source）")
+        act_source.setData("source")
+        act_source.setEnabled(owner is not None)
+
+        menu.addSeparator()
+
+        source_text = self._row_source(index.row())
+        act_remove = menu.addAction("删除（从来源关注表中移除）")
+        act_remove.setData("remove_source")
+        act_remove.setEnabled(owner is not None and bool(source_text))
+        if not source_text:
+            act_remove.setToolTip("该行“来源”为空，没有可删除的关注表记录")
+
+        menu.addSeparator()
+
         act_copy = menu.addAction("复制股票代码")
         act_copy.setData("copy")
 
@@ -2083,13 +2418,17 @@ class RealTimeFlowPanel(QObject):
             owner.show_stock_flow(code, name)
         elif action == "history" and owner is not None:
             owner.show_realtime_history(code, name)
+        elif action == "source" and owner is not None:
+            owner.rebuild_realtime_sources(self.trade_date)
+        elif action == "remove_source" and owner is not None:
+            owner.remove_from_sources(code, name, self._row_source(index.row()))
         elif action == "copy":
             QApplication.clipboard().setText(code)
 
     def _refit(self):
         if self.model.columnCount() == 0:
             return
-        fit_view_to_width(self.view, min_col=70, max_col=150)
+        fit_view_to_width(self.view, min_col=70, max_col=200)
 
     def eventFilter(self, obj, event):
         if obj is self.view and event.type() == QEvent.Type.Resize:
@@ -4568,6 +4907,220 @@ class Widget(QWidget):
 
     def is_delta_focused(self, code: str) -> bool:
         return _code_core(code) in self.delta_focus_codes
+
+    # ------------------------- 实时表来源（Source） -------------------------
+    # 顺序即 Source 文本里的拼接顺序，分隔符见 REALTIME_SOURCE_SEP
+    FOCUS_SOURCE_SPECS = (
+        ("FocusStock", "focused_codes"),
+        ("Rise2LimitFocusStock", "rise_focus_codes"),
+        ("Drop2LimitFocusStock", "drop_focus_codes"),
+        ("DeltaFocusStock", "delta_focus_codes"),
+    )
+
+    def focus_source_for(self, code: str) -> str:
+        """返回该股票所属的关注表名称，用“，”拼接（例如 FocusStock，Drop2LimitFocusStock）。"""
+        core = _code_core(code)
+        if not core:
+            return ""
+
+        parts = [
+            table
+            for table, attr in self.FOCUS_SOURCE_SPECS
+            if core in getattr(self, attr, set())
+        ]
+        return REALTIME_SOURCE_SEP.join(parts)
+
+    def rebuild_realtime_sources(self, trade_date: str = "") -> int:
+        """按关注表重算指定交易日（默认当前显示日）的 Source 列，返回更新行数。"""
+        date = str(trade_date or "").strip()
+        if not date:
+            date = self._today_iso()
+
+        db = self._ensure_write_db()
+        if db is None:
+            return -1
+
+        try:
+            rows = _query_bound(
+                db,
+                'SELECT "StockCode" FROM "%s" WHERE "TradeDate" = ?' % REALTIME_TABLE,
+                [date])
+        except Exception as exc:
+            QMessageBox.critical(self, "重算来源失败", str(exc))
+            return -1
+
+        if not rows:
+            QMessageBox.information(
+                self, "重算来源", f"{REALTIME_TABLE} 中没有 {date} 的数据。")
+            return 0
+
+        answer = QMessageBox.question(
+            self, "重算来源",
+            f"将按关注表重算 {date} 的 {len(rows)} 行 Source，是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return 0
+
+        sql = (
+            'UPDATE "%s" SET "Source" = ? WHERE "TradeDate" = ? AND %s = ?'
+            % (REALTIME_TABLE, CODE_NORM.format(col='"StockCode"'))
+        )
+
+        updated = 0
+        missing = 0
+        for row in rows:
+            code = "" if not row or row[0] is None else str(row[0])
+            if not code:
+                continue
+
+            source = self.focus_source_for(code)
+            if not source:
+                missing += 1
+                continue
+
+            query = QSqlQuery(db)
+            query.prepare(sql)
+            query.addBindValue(source)
+            query.addBindValue(date)
+            query.addBindValue(_code_core(code))
+            ok = query.exec()
+            affected = query.numRowsAffected() if ok else 0
+            query.finish()
+            if ok and affected > 0:
+                updated += affected
+
+        if self.realtime_panel is not None:
+            self.realtime_panel.load()
+
+        QMessageBox.information(
+            self, "重算来源",
+            f"{date}：已更新 {updated} 行；"
+            f"{missing} 行不在任何关注表中（Source 未改动）。")
+        return updated
+
+    # ------------------------- 按来源删除关注记录 -------------------------
+    # 表名 -> (重载关注代码集合的方法, 刷新对应面板的方法)
+    FOCUS_TABLE_SPECS = (
+        ("FocusStock", "_reload_focused_codes", "refresh_focus"),
+        ("Rise2LimitFocusStock", "_reload_rise_focus_codes", "refresh_rise_focus_panel"),
+        ("Drop2LimitFocusStock", "_reload_drop_focus_codes", "refresh_drop_focus_panel"),
+        ("DeltaFocusStock", "_reload_delta_focus_codes", "refresh_delta_focus_panel"),
+    )
+
+    @staticmethod
+    def parse_source_tables(source_text) -> list[str]:
+        """把“来源”文本拆成已知关注表名列表，未知项与重复项自动丢弃。
+
+        兼容半角/全角逗号、顿号、分号、竖线与空格等分隔符。
+        """
+        raw = str(source_text or "")
+        for sep in ("，", ",", "、", ";", "；", "|", "/", " ", "\t", "\n"):
+            raw = raw.replace(sep, ",")
+
+        known = {name.lower(): name for name, _reload, _refresh
+                 in Widget.FOCUS_TABLE_SPECS}
+
+        out: list[str] = []
+        seen: set[str] = set()
+        for part in raw.split(","):
+            key = part.strip().lower()
+            if not key:
+                continue
+            table = known.get(key)
+            if table and table not in seen:
+                seen.add(table)
+                out.append(table)
+        return out
+
+    def remove_from_sources(self, code: str, name: str, source_text: str) -> int:
+        """按“来源”列把该股票从对应关注表中删除，并同步该行 Source。"""
+        code = str(code or "").strip()
+        if not code:
+            return 0
+
+        tables = self.parse_source_tables(source_text)
+        if not tables:
+            QMessageBox.information(
+                self, "删除",
+                f"{code} 的“来源”为空或没有可识别的关注表，未做删除。")
+            return 0
+
+        db = self._ensure_write_db()
+        if db is None:
+            return -1
+
+        answer = QMessageBox.question(
+            self, "删除",
+            f"将从以下 {len(tables)} 张表中删除 {code} {name}：\n\n"
+            + "\n".join(f"· {t}" for t in tables)
+            + "\n\n注意：会删除该股票在这些表中的全部关注日期记录。\n\n确定继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return 0
+
+        sql = 'DELETE FROM "%s" WHERE %s = ?'
+        core = _code_core(code)
+        details: list[str] = []
+        total = 0
+
+        for table in tables:
+            query = QSqlQuery(db)
+            query.prepare(sql % (table, CODE_NORM.format(col='"StockCode"')))
+            query.addBindValue(core)
+            ok = query.exec()
+            affected = query.numRowsAffected() if ok else 0
+            err = query.lastError().text()
+            query.finish()
+
+            if ok:
+                affected = max(int(affected or 0), 0)
+                total += affected
+                details.append(f"{table}：删除 {affected} 行")
+            else:
+                details.append(f"{table}：失败（{err}）")
+
+        # 刷新四套关注集合与对应面板
+        for _table, reload_name, refresh_name in self.FOCUS_TABLE_SPECS:
+            reload_fn = getattr(self, reload_name, None)
+            refresh_fn = getattr(self, refresh_name, None)
+            try:
+                if callable(reload_fn):
+                    reload_fn()
+                if callable(refresh_fn):
+                    refresh_fn()
+            except Exception:
+                pass
+
+        self._flow_cache.clear()
+
+        # 同步实时表该行的 Source（删除后剩余的关注表）
+        remaining = self.focus_source_for(code)
+        date = self.realtime_panel.trade_date if self.realtime_panel else ""
+        if date:
+            update = QSqlQuery(db)
+            update.prepare(
+                'UPDATE "%s" SET "Source" = ? WHERE "TradeDate" = ? AND %s = ?'
+                % (REALTIME_TABLE, CODE_NORM.format(col='"StockCode"')))
+            update.addBindValue(remaining)
+            update.addBindValue(date)
+            update.addBindValue(core)
+            update.exec()
+            update.finish()
+
+        if self.realtime_panel is not None:
+            self.realtime_panel.load()
+
+        QMessageBox.information(
+            self, "删除完成",
+            f"{code} {name}：共删除 {total} 行。\n\n"
+            + "\n".join(details)
+            + (f"\n\n该行来源已更新为：{remaining}" if remaining
+               else "\n\n该股票已不在任何关注表中。"))
+        return total
 
     def _insert_focus_row(self, db: QSqlDatabase, sql: str, code: str, name: str):
         query = QSqlQuery(db)
