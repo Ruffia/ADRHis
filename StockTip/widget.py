@@ -1706,9 +1706,22 @@ class ThresholdColorDelegate(QStyledItemDelegate):
 
 
 class RealTimeFlowDelegate(ThresholdColorDelegate):
-    """实时资金流：代码 / 名称 / 来源之后的数值列按正负着色。"""
+    """实时资金流：行号 / 代码 / 名称 / 来源之后的数值列按正负着色。
 
-    SKIP_TITLES = (REALTIME_CODE_TITLE, REALTIME_NAME_TITLE, REALTIME_SOURCE_TITLE)
+    另外支持“标记”行：被标记的股票整行显示浅黄底（标记只存在于内存，
+    程序退出即失效，不会写入数据库）。
+    """
+
+    SKIP_TITLES = (ROW_NO_TITLE, REALTIME_CODE_TITLE,
+                   REALTIME_NAME_TITLE, REALTIME_SOURCE_TITLE)
+
+    MARK_BG = QColor("#FFF59D")     # 浅黄
+    MARK_FG = QColor("#4E342E")     # 深褐
+
+    def __init__(self, parent=None, marked_codes: set[str] | None = None):
+        super().__init__(parent)
+        self.marked_codes = marked_codes if marked_codes is not None else set()
+        self._rt_code_col = -1
 
     def _first_data_column(self, model) -> int:
         for col in range(model.columnCount()):
@@ -1719,10 +1732,42 @@ class RealTimeFlowDelegate(ThresholdColorDelegate):
             return col
         return model.columnCount()
 
+    def _row_code(self, index) -> str:
+        model = index.model()
+        if model is None:
+            return ""
+
+        if self._rt_code_col >= 0:
+            title = str(model.headerData(
+                self._rt_code_col, Qt.Orientation.Horizontal,
+                Qt.ItemDataRole.DisplayRole) or "")
+            if title not in (REALTIME_CODE_TITLE, CODE_COL_TITLE):
+                self._rt_code_col = -1
+
+        if self._rt_code_col < 0:
+            for col in range(model.columnCount()):
+                title = str(model.headerData(
+                    col, Qt.Orientation.Horizontal,
+                    Qt.ItemDataRole.DisplayRole) or "")
+                if title in (REALTIME_CODE_TITLE, CODE_COL_TITLE):
+                    self._rt_code_col = col
+                    break
+
+        if self._rt_code_col < 0:
+            return ""
+        value = model.index(index.row(), self._rt_code_col).data()
+        return "" if value is None else _code_core(value)
+
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
 
         if option.state & QStyle.StateFlag.State_Selected:
+            return
+
+        # 标记行优先：整行浅黄
+        if self.marked_codes and self._row_code(index) in self.marked_codes:
+            option.backgroundBrush = QBrush(self.MARK_BG)
+            option.palette.setColor(QPalette.ColorRole.Text, self.MARK_FG)
             return
 
         model = index.model()
@@ -2128,11 +2173,14 @@ class RealTimeFlowPanel(QObject):
         self.time_cols: list[str] = []
         self.base_time = ""
         self.meta: dict | None = None
+        # 临时标记（仅内存，程序退出即失效，不写数据库）
+        self.marked_codes: set[str] = set()
 
         self.model = QStandardItemModel(0, 0, self)
         apply_table_style(view)
         view.setModel(self.model)
-        view.setItemDelegate(RealTimeFlowDelegate(view))
+        view.setItemDelegate(
+            RealTimeFlowDelegate(view, marked_codes=self.marked_codes))
 
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         view.customContextMenuRequested.connect(self._show_context_menu)
@@ -2260,7 +2308,7 @@ class RealTimeFlowPanel(QObject):
             start = 0
             used_times = list(times)
 
-        headers = [REALTIME_CODE_TITLE]
+        headers = [ROW_NO_TITLE, REALTIME_CODE_TITLE]
         if has_name:
             headers.append(REALTIME_NAME_TITLE)
         if has_source:
@@ -2270,8 +2318,8 @@ class RealTimeFlowPanel(QObject):
             headers.append("%s-%s" % (used_times[i], used_times[i - 1]))
 
         data = []
-        for code, name, source, values in raw_rows:
-            cells = [code]
+        for seq, (code, name, source, values) in enumerate(raw_rows, start=1):
+            cells = [seq, code]
             if has_name:
                 cells.append(name)
             if has_source:
@@ -2340,19 +2388,24 @@ class RealTimeFlowPanel(QObject):
 
     # ---------- 右键菜单 ----------
     def _row_code_name(self, row: int):
+        """按表头标题取代码与名称，列顺序变化（例如新增行号列）也不会错位。"""
         model = self.model
         if row < 0 or model.columnCount() == 0:
             return "", ""
 
-        code = model.index(row, 0).data()
+        code = ""
         name = ""
-        if model.columnCount() > 1:
+        for col in range(model.columnCount()):
             title = str(model.headerData(
-                1, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
-            if title == REALTIME_NAME_TITLE:
-                name = model.index(row, 1).data() or ""
+                col, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
+            if title == REALTIME_CODE_TITLE:
+                value = model.index(row, col).data()
+                code = "" if value is None else str(value)
+            elif title == REALTIME_NAME_TITLE:
+                value = model.index(row, col).data()
+                name = "" if value is None else str(value)
 
-        return ("" if code is None else str(code)), ("" if name is None else str(name))
+        return code, name
 
     def _row_source(self, row: int) -> str:
         """读取当前行“来源”列的文本。"""
@@ -2366,6 +2419,35 @@ class RealTimeFlowPanel(QObject):
                 value = model.index(row, col).data()
                 return "" if value is None else str(value)
         return ""
+
+    # ---------- 临时标记（仅内存，进程退出即失效） ----------
+    def is_marked(self, code: str) -> bool:
+        core = _code_core(code)
+        return bool(core) and core in self.marked_codes
+
+    def toggle_mark(self, code: str) -> bool:
+        """切换标记状态，返回切换后是否处于“已标记”。"""
+        core = _code_core(code)
+        if not core:
+            return False
+
+        if core in self.marked_codes:
+            self.marked_codes.discard(core)
+            marked = False
+        else:
+            self.marked_codes.add(core)
+            marked = True
+
+        # 选中态的系统高亮会盖住标记色，切完标记后取消选中让颜色立即可见
+        self.view.clearSelection()
+        self.view.viewport().update()
+        return marked
+
+    def clear_marks(self):
+        """清除全部标记（重新加载数据时也可调用，标记不落库）。"""
+        if self.marked_codes:
+            self.marked_codes.clear()
+            self.view.viewport().update()
 
     def _show_context_menu(self, pos):
         index = self.view.indexAt(pos)
@@ -2388,6 +2470,11 @@ class RealTimeFlowPanel(QObject):
         act_history = menu.addAction("查看实时流向历史")
         act_history.setData("history")
         act_history.setEnabled(owner is not None)
+
+        is_marked = self.is_marked(code)
+        act_mark = menu.addAction("取消标记" if is_marked else "标记")
+        act_mark.setData("toggle_mark")
+        act_mark.setToolTip("标记为临时状态，程序退出后不再保留")
 
         menu.addSeparator()
 
@@ -2418,6 +2505,8 @@ class RealTimeFlowPanel(QObject):
             owner.show_stock_flow(code, name)
         elif action == "history" and owner is not None:
             owner.show_realtime_history(code, name)
+        elif action == "toggle_mark":
+            self.toggle_mark(code)
         elif action == "source" and owner is not None:
             owner.rebuild_realtime_sources(self.trade_date)
         elif action == "remove_source" and owner is not None:
@@ -2429,6 +2518,13 @@ class RealTimeFlowPanel(QObject):
         if self.model.columnCount() == 0:
             return
         fit_view_to_width(self.view, min_col=70, max_col=200)
+
+        for col in range(self.model.columnCount()):
+            title = str(self.model.headerData(
+                col, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
+            if title == ROW_NO_TITLE:
+                self.view.setColumnWidth(col, 56)
+                break
 
     def eventFilter(self, obj, event):
         if obj is self.view and event.type() == QEvent.Type.Resize:
