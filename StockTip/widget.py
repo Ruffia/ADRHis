@@ -68,6 +68,10 @@ REALTIME_NAME_TITLE = "股票名称"
 REALTIME_SOURCE_COL = "Source"            # 数据来源：FocusStock / Drop2LimitFocusStock …
 REALTIME_SOURCE_TITLE = "来源"
 REALTIME_SOURCE_SEP = "，"                # 多张来源表拼接/解析用（全角逗号）
+REALTIME_PRICE_COL = "Price"              # 实时价格列（由抓取程序写入）
+REALTIME_PRICE_TITLE = "价格"
+REALTIME_RISE_COL = "Rise"                # 实时涨幅列（由抓取程序写入，单位 %）
+REALTIME_RISE_TITLE = "涨幅(%)"
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
 
 # IndividualFundFlow（外层页签 + 四个子页签）
@@ -558,11 +562,16 @@ def _inspect_realtime_table(db: QSqlDatabase):
     name_col = pick("StockName", "Name")
     source_col = pick(REALTIME_SOURCE_COL, "SourceType", "From") or next(
         (c for c in cols if "source" in c.lower()), None)
+    price_col = pick(REALTIME_PRICE_COL, "LastPrice", "CurrentPrice") or next(
+        (c for c in cols if c.lower() in ("price", "lastprice", "currentprice")), None)
+    rise_col = pick(REALTIME_RISE_COL, "PctChange", "ChangePercent", "RisePct") or next(
+        (c for c in cols
+         if c.lower() in ("rise", "pctchange", "changepercent", "risepct")), None)
 
     if name_col is None:
         rest = [c for c in cols
                 if c not in times
-                and c not in (date_col, code_col, source_col)]
+                and c not in (date_col, code_col, source_col, price_col, rise_col)]
         name_col = rest[0] if rest else None
 
     return {
@@ -570,6 +579,8 @@ def _inspect_realtime_table(db: QSqlDatabase):
         "code": code_col,
         "name": name_col,
         "source": source_col,
+        "price": price_col,
+        "rise": rise_col,
         "times": times,
         "all": cols,
     }
@@ -757,6 +768,23 @@ def rise_color(v: float):
     if v < -5:
         return "#81C784", "#1B5E20"
     if v < -3:
+        return "#C8E6C9", "#1B5E20"
+    return None
+
+
+def realtime_rise_color(v: float):
+    """实时涨幅配色：红涨绿跌（A 股习惯）。"""
+    if v >= 9.8:
+        return "#C62828", "#FFFFFF"
+    if v >= 5.0:
+        return "#E57373", "#FFFFFF"
+    if v > 0.0:
+        return "#FFCDD2", "#8B0000"
+    if v <= -9.8:
+        return "#1B5E20", "#FFFFFF"
+    if v <= -5.0:
+        return "#43A047", "#FFFFFF"
+    if v < 0.0:
         return "#C8E6C9", "#1B5E20"
     return None
 
@@ -1713,7 +1741,8 @@ class RealTimeFlowDelegate(ThresholdColorDelegate):
     """
 
     SKIP_TITLES = (ROW_NO_TITLE, REALTIME_CODE_TITLE,
-                   REALTIME_NAME_TITLE, REALTIME_SOURCE_TITLE)
+                   REALTIME_NAME_TITLE, REALTIME_SOURCE_TITLE,
+                   REALTIME_PRICE_TITLE, REALTIME_RISE_TITLE)
 
     MARK_BG = QColor("#FFF59D")     # 浅黄
     MARK_FG = QColor("#4E342E")     # 深褐
@@ -1773,6 +1802,31 @@ class RealTimeFlowDelegate(ThresholdColorDelegate):
         model = index.model()
         if model is None:
             return
+
+        header = str(model.headerData(
+            index.column(), Qt.Orientation.Horizontal,
+            Qt.ItemDataRole.DisplayRole) or "")
+
+        # 涨幅列：红涨绿跌
+        if header.startswith("涨幅"):
+            try:
+                value = float(index.data(Qt.ItemDataRole.DisplayRole))
+            except (TypeError, ValueError):
+                return
+
+            colors = realtime_rise_color(value)
+            if colors is None:
+                return
+
+            bg, fg = colors
+            option.backgroundBrush = QBrush(QColor(bg))
+            option.palette.setColor(QPalette.ColorRole.Text, QColor(fg))
+            return
+
+        # 价格列不做颜色标记
+        if header == REALTIME_PRICE_TITLE:
+            return
+
         if index.column() < self._first_data_column(model):
             return
 
@@ -2257,12 +2311,18 @@ class RealTimeFlowPanel(QObject):
         times = meta["times"]
         has_name = meta["name"] is not None
         has_source = meta.get("source") is not None
+        has_price = meta.get("price") is not None
+        has_rise = meta.get("rise") is not None
 
         select_cols = [meta["code"]]
         if has_name:
             select_cols.append(meta["name"])
         if has_source:
             select_cols.append(meta["source"])
+        if has_price:
+            select_cols.append(meta["price"])
+        if has_rise:
+            select_cols.append(meta["rise"])
         select_cols += times
 
         sql = 'SELECT %s FROM "%s" WHERE "%s" = ?' % (
@@ -2279,30 +2339,49 @@ class RealTimeFlowPanel(QObject):
             self.view.setToolTip(f"查询实时资金流失败：{exc}")
             return
 
-        # 先解析成 (代码, 名称, 来源, [各时点原始值])
-        time_start = 1 + (1 if has_name else 0) + (1 if has_source else 0)
-        name_idx = 1 if has_name else -1
-        source_idx = (1 + (1 if has_name else 0)) if has_source else -1
+        # 先解析成 (代码, 名称, 来源, 价格, 涨幅, [各时点原始值])
+        cursor = 1
+        name_idx = cursor if has_name else -1
+        cursor += 1 if has_name else 0
+        source_idx = cursor if has_source else -1
+        cursor += 1 if has_source else 0
+        price_idx = cursor if has_price else -1
+        cursor += 1 if has_price else 0
+        rise_idx = cursor if has_rise else -1
+        cursor += 1 if has_rise else 0
+        time_start = cursor
+
+        def _cell(row, idx):
+            return row[idx] if 0 <= idx < len(row) else None
+
+        def _num(row, idx):
+            raw = _cell(row, idx)
+            try:
+                return None if raw is None else float(raw)
+            except (TypeError, ValueError):
+                return None
 
         raw_rows: list[tuple] = []
         for r in rows:
             values = []
             for i in range(len(times)):
-                idx = time_start + i
-                raw = r[idx] if idx < len(r) else None
+                raw = _cell(r, time_start + i)
                 try:
                     values.append(None if raw is None else float(raw))
                 except (TypeError, ValueError):
                     values.append(None)
             raw_rows.append((
                 r[0],
-                (r[name_idx] if 0 <= name_idx < len(r) else "") or "",
-                (r[source_idx] if 0 <= source_idx < len(r) else "") or "",
+                (_cell(r, name_idx) or ""),
+                (_cell(r, source_idx) or ""),
+                _num(r, price_idx),
+                _num(r, rise_idx),
                 values,
             ))
 
         # 起点：最早有数据的时点（T0945 没数据就自动退到 T1000 / T1015 …）
-        start = _first_observed_index([v for (_c, _n, _s, v) in raw_rows])
+        start = _first_observed_index(
+            [v for (_c, _n, _s, _p, _r, v) in raw_rows])
         used_times = list(times[start:]) or list(times)
         if not used_times:
             start = 0
@@ -2313,17 +2392,25 @@ class RealTimeFlowPanel(QObject):
             headers.append(REALTIME_NAME_TITLE)
         if has_source:
             headers.append(REALTIME_SOURCE_TITLE)
+        if has_price:
+            headers.append(REALTIME_PRICE_TITLE)
+        if has_rise:
+            headers.append(REALTIME_RISE_TITLE)
         headers.append(used_times[0])
         for i in range(1, len(used_times)):
             headers.append("%s-%s" % (used_times[i], used_times[i - 1]))
 
         data = []
-        for seq, (code, name, source, values) in enumerate(raw_rows, start=1):
+        for seq, (code, name, source, price, rise, values) in enumerate(raw_rows, start=1):
             cells = [seq, code]
             if has_name:
                 cells.append(name)
             if has_source:
                 cells.append(source)
+            if has_price:
+                cells.append(None if price is None else round(price, 2))
+            if has_rise:
+                cells.append(None if rise is None else round(rise, 2))
 
             last = None
             for cur in values[start: start + len(used_times)]:
@@ -2356,6 +2443,7 @@ class RealTimeFlowPanel(QObject):
             f"起点 {self.base_time} 显示累计值{skip_note}，"
             f"其后 {max(len(used_times) - 1, 0)} 列为相邻时点变化量（Delta）；"
             f"某行若前面时点缺数据，该行第一个有值的列显示累计值；"
+            f"“{REALTIME_PRICE_TITLE}”“{REALTIME_RISE_TITLE}”为抓取程序写入的实时价格与涨幅；"
             f"“{REALTIME_SOURCE_TITLE}”列 = 该股票被哪些关注表收录；"
             f"右键可查看资金流向或实时流向历史")
 
