@@ -195,7 +195,7 @@ WITH cal AS (
 seqd AS (
     SELECT
         f."TradeDate", f."StockCode", f."StockName", f."Price", f."Rise",
-        f."FundFlow_MainForce",
+        f."FundFlow_MainForce",{inspect_col}
         c.dno AS mkt_dno,
         ROW_NUMBER() OVER (PARTITION BY f."StockCode" ORDER BY f."TradeDate") AS seq
     FROM "{table}" f
@@ -233,7 +233,7 @@ SELECT
     "FundFlow_MainForce" AS "主力净流入(万元)",
     COUNT(*) OVER (PARTITION BY "StockCode") AS "该股背离次数"
 FROM hits
-WHERE Price < 40.0
+WHERE Price < 40.0{inspect_filter}
 ORDER BY "StockCode", "TradeDate";
 """
 
@@ -4227,9 +4227,25 @@ class FundFlowTable(QObject):
         self.focused_codes = focused_codes
 
         self.model = FundFlowQueryModel(self)
-        self.sql = FUND_FLOW_SQL_TEMPLATE.format(table=table)
+        self.inspect_col = self._find_column_name(
+            ("Inpsect", "Inspect", "IsInspect", "NeedInspect"))
+        self.has_inspect = bool(self.inspect_col)
+        self.sql = FUND_FLOW_SQL_TEMPLATE.format(
+            table=table,
+            inspect_col=('\n        f."%s",' % self.inspect_col
+                         if self.has_inspect else ""),
+            inspect_filter=('\n  AND COALESCE("%s", 1) = 1' % self.inspect_col
+                            if self.has_inspect else ""),
+        )
         self._col_code = -1
         self._col_name = -1
+
+        if not self.has_inspect:
+            try:
+                print(f"[StockTip] {table}: 未找到 Inpsect 列，当前列 = "
+                      f"{_table_columns(self.db, table)}")
+            except Exception:
+                pass
 
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
@@ -4278,6 +4294,20 @@ class FundFlowTable(QObject):
                 return col
         return -1
 
+    def _find_column_name(self, candidates) -> str:
+        """按候选名（不区分大小写）返回表里真实存在的列名，找不到返回空串。"""
+        try:
+            cols = _table_columns(self.db, self.table)
+        except Exception:
+            return ""
+
+        by_lower = {str(c).lower(): str(c) for c in cols}
+        for name in candidates:
+            real = by_lower.get(str(name).lower())
+            if real:
+                return real
+        return ""
+
     def row_code_name(self, row: int):
         if self._col_code < 0 or row < 0:
             return "", ""
@@ -4310,6 +4340,18 @@ class FundFlowTable(QObject):
 
         menu.addSeparator()
 
+        act_skip_row = menu.addAction("不考察（仅该背离日）")
+        act_skip_row.setData("inspect_row")
+
+        act_skip_all = menu.addAction("不考察（该股票全部背离）")
+        act_skip_all.setData("inspect_all")
+
+        if not self.has_inspect:
+            tip = f"{self.table} 中没有 Inpsect / Inspect 列，无法设置"
+            for act in (act_skip_row, act_skip_all):
+                act.setEnabled(False)
+                act.setToolTip(tip)
+
         already = self.owner.is_focused(code)
         act_focus = menu.addAction("已在今日关注名单中" if already else "Add Focus")
         act_focus.setData("focus")
@@ -4328,6 +4370,104 @@ class FundFlowTable(QObject):
             QApplication.clipboard().setText(code)
         elif action == "focus":
             self.owner.add_focus(code, name)
+        elif action == "inspect_row":
+            self._mark_not_inspected(
+                code, name, self._row_divergence_date(index.row()), False)
+        elif action == "inspect_all":
+            self._mark_not_inspected(code, name, "", True)
+
+    # ---------- 不考察（Inpsect = 0） ----------
+    def _column_index(self, title: str) -> int:
+        model = self.view.model()
+        if model is None:
+            return -1
+        for col in range(model.columnCount()):
+            if str(model.headerData(col, Qt.Orientation.Horizontal) or "") == title:
+                return col
+        return -1
+
+    def _row_divergence_date(self, row: int) -> str:
+        col = self._column_index("背离日")
+        if col < 0:
+            col = self._column_index("TradeDate")
+        if col < 0:
+            return ""
+        value = self.model.index(row, col).data()
+        return "" if value is None else str(value)[:10]
+
+    def _set_inspect_off(self, code: str, date: str, whole_stock: bool) -> int:
+        """把 Inpsect 置 0；whole_stock=True 时作用于该股票全部背离日。"""
+        owner = self.owner
+        ensure = getattr(owner, "_ensure_write_db", None) if owner is not None else None
+        if not callable(ensure):
+            return -1
+        try:
+            db = ensure()
+        except Exception:
+            db = None
+        if db is None:
+            return -1
+
+        core = _code_core(code)
+        code_norm = CODE_NORM.format(col='"StockCode"')
+        column = self.inspect_col or "Inpsect"
+
+        if whole_stock:
+            sql = 'UPDATE "%s" SET "%s" = 0 WHERE %s = ?' % (
+                self.table, column, code_norm)
+            params = [core]
+        else:
+            sql = ('UPDATE "%s" SET "%s" = 0 '
+                   'WHERE "TradeDate" = ? AND %s = ?' % (
+                       self.table, column, code_norm))
+            params = [date, core]
+
+        query = QSqlQuery(db)
+        query.prepare(sql)
+        for value in params:
+            query.addBindValue(value)
+        ok = query.exec()
+        affected = query.numRowsAffected() if ok else -1
+        err = query.lastError().text()
+        query.finish()
+
+        if not ok:
+            QMessageBox.critical(self.view, "不考察失败", err)
+            return -1
+        return max(int(affected or 0), 0)
+
+    def _mark_not_inspected(self, code: str, name: str, date: str,
+                            whole_stock: bool):
+        if not self.has_inspect:
+            return
+
+        if not whole_stock and not date:
+            QMessageBox.warning(
+                self.view, "不考察", "无法确定该行的背离日，操作已取消。")
+            return
+
+        scope = ("该股票的全部背离记录" if whole_stock
+                 else f"{date} 这一条背离记录")
+
+        answer = QMessageBox.question(
+            self.view, "不考察",
+            f"确定把 {code} {name} 的{scope}设为“不需要考察”吗？\n\n"
+            f"设置后 {self.table} 页面将不再显示这些记录；"
+            f"如需恢复，可在数据库里把 Inpsect 改回 1。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        affected = self._set_inspect_off(code, date, whole_stock)
+        if affected < 0:
+            return
+
+        self.load()
+        QMessageBox.information(
+            self.view, "不考察",
+            f"已把 {code} {name} 的 {affected} 条记录设为“不需要考察”，页面已刷新。")
 
     def _open_detail(self, index):
         if not index.isValid():
