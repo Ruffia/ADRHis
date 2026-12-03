@@ -72,6 +72,7 @@ REALTIME_PRICE_COL = "Price"              # 实时价格列（由抓取程序写
 REALTIME_PRICE_TITLE = "价格"
 REALTIME_RISE_COL = "Rise"                # 实时涨幅列（由抓取程序写入，单位 %）
 REALTIME_RISE_TITLE = "涨幅(%)"
+REALTIME_CONCERN_COL = "Concern"          # 关注标记：0=不关注，1=关注（持久化到库）
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
 
 # IndividualFundFlow（外层页签 + 四个子页签）
@@ -567,6 +568,8 @@ def _inspect_realtime_table(db: QSqlDatabase):
     rise_col = pick(REALTIME_RISE_COL, "PctChange", "ChangePercent", "RisePct") or next(
         (c for c in cols
          if c.lower() in ("rise", "pctchange", "changepercent", "risepct")), None)
+    concern_col = pick(REALTIME_CONCERN_COL, "Marked", "IsConcern") or next(
+        (c for c in cols if c.lower() in ("concern", "marked", "isconcern")), None)
 
     if name_col is None:
         rest = [c for c in cols
@@ -581,6 +584,7 @@ def _inspect_realtime_table(db: QSqlDatabase):
         "source": source_col,
         "price": price_col,
         "rise": rise_col,
+        "concern": concern_col,
         "times": times,
         "all": cols,
     }
@@ -1736,8 +1740,9 @@ class ThresholdColorDelegate(QStyledItemDelegate):
 class RealTimeFlowDelegate(ThresholdColorDelegate):
     """实时资金流：行号 / 代码 / 名称 / 来源之后的数值列按正负着色。
 
-    另外支持“标记”行：被标记的股票整行显示浅黄底（标记只存在于内存，
-    程序退出即失效，不会写入数据库）。
+    另外支持“标记”行：被标记的股票整行显示浅黄底。
+    标记状态保存在 IndividuaRealTimeFundFlow_MainForce.Concern（0/1），
+    重新打开程序或刷新页面后依然保留。
     """
 
     SKIP_TITLES = (ROW_NO_TITLE, REALTIME_CODE_TITLE,
@@ -2011,6 +2016,8 @@ class RealTimeHistoryDialog(QDialog):
         self.times: list[str] = list(self.meta.get("times") or []) if self.meta else []
         self.records: list[tuple] = []
         self.has_source = False
+        self.has_price = False
+        self.has_rise = False
         self._fitted = False
 
         self.setWindowTitle(
@@ -2023,10 +2030,12 @@ class RealTimeHistoryDialog(QDialog):
         self.view.setModel(self.model)
         self.view.setItemDelegate(RealTimeFlowDelegate(self.view))
 
-        self.chk_delta = QCheckBox("显示变化量 Delta（相邻时点相减）", self)
+        self.chk_delta = QCheckBox("显示 15 分钟变化量 Delta（相邻时点相减）", self)
+        self.chk_delta.setChecked(True)
         self.chk_delta.setToolTip(
-            "不勾选：显示每个交易日的原始快照；\n"
-            "勾选：以当日第一个有数据的时点为起点显示累计值，其后为变化量。")
+            "勾选（默认）：每个交易日以当日第一个有数据的时点为起点显示累计值，\n"
+            "其后各列显示与上一个 15 分钟时点的变化量；\n"
+            "不勾选：显示每个交易日的原始快照。")
         self.chk_delta.toggled.connect(self._render)
 
         self.status = QLabel("正在加载…", self)
@@ -2059,6 +2068,8 @@ class RealTimeHistoryDialog(QDialog):
         code_col = meta["code"]
         name_col = meta["name"]
         source_col = meta.get("source")
+        price_col = meta.get("price")
+        rise_col = meta.get("rise")
         if not date_col:
             self.status.setText(f"{REALTIME_TABLE} 中没有日期列")
             return
@@ -2068,6 +2079,10 @@ class RealTimeHistoryDialog(QDialog):
             select_cols.append(name_col)
         if source_col:
             select_cols.append(source_col)
+        if price_col:
+            select_cols.append(price_col)
+        if rise_col:
+            select_cols.append(rise_col)
         select_cols += self.times
 
         where = CODE_NORM.format(col='"%s"' % code_col)
@@ -2090,15 +2105,38 @@ class RealTimeHistoryDialog(QDialog):
 
         has_name = name_col is not None
         has_source = source_col is not None
-        time_start = 2 + (1 if has_name else 0) + (1 if has_source else 0)
+        has_price = price_col is not None
+        has_rise = rise_col is not None
         self.has_source = has_source
+        self.has_price = has_price
+        self.has_rise = has_rise
+
+        cursor = 2
+        name_idx = cursor if has_name else -1
+        cursor += 1 if has_name else 0
+        source_idx = cursor if has_source else -1
+        cursor += 1 if has_source else 0
+        price_idx = cursor if has_price else -1
+        cursor += 1 if has_price else 0
+        rise_idx = cursor if has_rise else -1
+        cursor += 1 if has_rise else 0
+        time_start = cursor
+
+        def _cell(row, idx):
+            return row[idx] if 0 <= idx < len(row) else None
+
+        def _num(row, idx):
+            raw = _cell(row, idx)
+            try:
+                return None if raw is None else float(raw)
+            except (TypeError, ValueError):
+                return None
 
         records = []
         for r in rows:
             values = []
             for i in range(len(self.times)):
-                idx = time_start + i
-                raw = r[idx] if idx < len(r) else None
+                raw = _cell(r, time_start + i)
                 try:
                     values.append(None if raw is None else float(raw))
                 except (TypeError, ValueError):
@@ -2107,9 +2145,10 @@ class RealTimeHistoryDialog(QDialog):
             records.append((
                 str(r[0])[:10] if r[0] is not None else "",
                 r[1] if len(r) > 1 else self.code,
-                (r[2] if has_name and len(r) > 2 else "") or "",
-                (r[3] if (has_name and has_source and len(r) > 3)
-                 else (r[2] if (has_source and not has_name and len(r) > 2) else "")) or "",
+                (_cell(r, name_idx) or ""),
+                (_cell(r, source_idx) or ""),
+                _num(r, price_idx),
+                _num(r, rise_idx),
                 values,
             ))
 
@@ -2126,12 +2165,18 @@ class RealTimeHistoryDialog(QDialog):
             return
 
         has_source = bool(getattr(self, "has_source", False))
+        has_price = bool(getattr(self, "has_price", False))
+        has_rise = bool(getattr(self, "has_rise", False))
 
         headers = ["交易日", "股票代码", "股票名称"]
         if has_source:
             headers.append(REALTIME_SOURCE_TITLE)
+        if has_price:
+            headers.append(REALTIME_PRICE_TITLE)
+        if has_rise:
+            headers.append(REALTIME_RISE_TITLE)
         if delta:
-            headers.append(self.times[0])
+            headers.append("%s(累计)" % self.times[0])
             headers += ["%s-%s" % (self.times[i], self.times[i - 1])
                         for i in range(1, len(self.times))]
         else:
@@ -2141,10 +2186,14 @@ class RealTimeHistoryDialog(QDialog):
         self.model.setColumnCount(len(headers))
         self.model.setHorizontalHeaderLabels(headers)
 
-        for date, code, name, source, values in self.records:
+        for date, code, name, source, price, rise, values in self.records:
             cells = [date, code, name]
             if has_source:
                 cells.append(source)
+            if has_price:
+                cells.append(None if price is None else round(price, 2))
+            if has_rise:
+                cells.append(None if rise is None else round(rise, 2))
             if delta:
                 last = None
                 for cur in values:
@@ -2170,7 +2219,7 @@ class RealTimeHistoryDialog(QDialog):
                 items.append(item)
             self.model.appendRow(items)
 
-        mode = "变化量 Delta（每日起点为累计值）" if delta else "原始快照"
+        mode = "15 分钟变化量 Delta（每日起点为累计值）" if delta else "原始快照"
 
         first = self.records[0][0] if self.records else "-"
         last_date = self.records[-1][0] if self.records else "-"
@@ -2178,7 +2227,7 @@ class RealTimeHistoryDialog(QDialog):
         skipped_note = ""
         if self.records:
             starts = []
-            for _d, _c, _n, _s, values in self.records:
+            for _d, _c, _n, _s, _p, _r, values in self.records:
                 idx = next((i for i, v in enumerate(values) if v is not None), None)
                 if idx is not None:
                     starts.append(idx)
@@ -2227,8 +2276,10 @@ class RealTimeFlowPanel(QObject):
         self.time_cols: list[str] = []
         self.base_time = ""
         self.meta: dict | None = None
-        # 临时标记（仅内存，程序退出即失效，不写数据库）
+        # 标记状态：与 IndividuaRealTimeFundFlow_MainForce.Concern 同步（0/1），
+        # 重启程序后从库中恢复，因此同一天只需标记一次。
         self.marked_codes: set[str] = set()
+        self.has_concern = False
 
         self.model = QStandardItemModel(0, 0, self)
         apply_table_style(view)
@@ -2313,6 +2364,8 @@ class RealTimeFlowPanel(QObject):
         has_source = meta.get("source") is not None
         has_price = meta.get("price") is not None
         has_rise = meta.get("rise") is not None
+        has_concern = meta.get("concern") is not None
+        self.has_concern = has_concern
 
         select_cols = [meta["code"]]
         if has_name:
@@ -2323,6 +2376,8 @@ class RealTimeFlowPanel(QObject):
             select_cols.append(meta["price"])
         if has_rise:
             select_cols.append(meta["rise"])
+        if has_concern:
+            select_cols.append(meta["concern"])
         select_cols += times
 
         sql = 'SELECT %s FROM "%s" WHERE "%s" = ?' % (
@@ -2339,7 +2394,7 @@ class RealTimeFlowPanel(QObject):
             self.view.setToolTip(f"查询实时资金流失败：{exc}")
             return
 
-        # 先解析成 (代码, 名称, 来源, 价格, 涨幅, [各时点原始值])
+        # 先解析成 (代码, 名称, 来源, 价格, 涨幅, 关注标记, [各时点原始值])
         cursor = 1
         name_idx = cursor if has_name else -1
         cursor += 1 if has_name else 0
@@ -2349,6 +2404,8 @@ class RealTimeFlowPanel(QObject):
         cursor += 1 if has_price else 0
         rise_idx = cursor if has_rise else -1
         cursor += 1 if has_rise else 0
+        concern_idx = cursor if has_concern else -1
+        cursor += 1 if has_concern else 0
         time_start = cursor
 
         def _cell(row, idx):
@@ -2360,6 +2417,13 @@ class RealTimeFlowPanel(QObject):
                 return None if raw is None else float(raw)
             except (TypeError, ValueError):
                 return None
+
+        def _concern(row):
+            raw = _cell(row, concern_idx)
+            try:
+                return 0 if raw is None else int(float(raw))
+            except (TypeError, ValueError):
+                return 0
 
         raw_rows: list[tuple] = []
         for r in rows:
@@ -2376,12 +2440,22 @@ class RealTimeFlowPanel(QObject):
                 (_cell(r, source_idx) or ""),
                 _num(r, price_idx),
                 _num(r, rise_idx),
+                _concern(r),
                 values,
             ))
 
+        # 从库中的 Concern 恢复标记状态（同一天只需标记一次，重启仍可见）
+        restored = {
+            _code_core(row[0])
+            for row in raw_rows
+            if row[5] == 1 and _code_core(row[0])
+        }
+        self.marked_codes.clear()
+        self.marked_codes.update(restored)
+
         # 起点：最早有数据的时点（T0945 没数据就自动退到 T1000 / T1015 …）
         start = _first_observed_index(
-            [v for (_c, _n, _s, _p, _r, v) in raw_rows])
+            [v for (_c, _n, _s, _p, _r, _m, v) in raw_rows])
         used_times = list(times[start:]) or list(times)
         if not used_times:
             start = 0
@@ -2401,7 +2475,8 @@ class RealTimeFlowPanel(QObject):
             headers.append("%s-%s" % (used_times[i], used_times[i - 1]))
 
         data = []
-        for seq, (code, name, source, price, rise, values) in enumerate(raw_rows, start=1):
+        for seq, (code, name, source, price, rise, _concern, values) in enumerate(
+                raw_rows, start=1):
             cells = [seq, code]
             if has_name:
                 cells.append(name)
@@ -2508,23 +2583,76 @@ class RealTimeFlowPanel(QObject):
                 return "" if value is None else str(value)
         return ""
 
-    # ---------- 临时标记（仅内存，进程退出即失效） ----------
+    # ---------- 关注标记（写入 Concern 字段，重启后仍保留） ----------
     def is_marked(self, code: str) -> bool:
         core = _code_core(code)
         return bool(core) and core in self.marked_codes
 
+    def _set_concern(self, codes: list[str], value: int) -> int:
+        """把若干股票在当前交易日的 Concern 设为 value。
+
+        返回受影响行数；-1 表示写库失败；0 表示没有可写库/没有 Concern 列。
+        """
+        date = str(self.trade_date or "").strip()
+        if not date or not self.has_concern:
+            return 0
+
+        owner = self.owner
+        ensure = getattr(owner, "_ensure_write_db", None) if owner is not None else None
+        if not callable(ensure):
+            return -1
+        try:
+            db = ensure()
+        except Exception:
+            db = None
+        if db is None:
+            return -1
+
+        sql = ('UPDATE "%s" SET "Concern" = ? WHERE "TradeDate" = ? AND %s = ?'
+               % (REALTIME_TABLE, CODE_NORM.format(col='"StockCode"')))
+
+        total = 0
+        for code in codes:
+            core = _code_core(code)
+            if not core:
+                continue
+
+            query = QSqlQuery(db)
+            query.prepare(sql)
+            query.addBindValue(int(value))
+            query.addBindValue(date)
+            query.addBindValue(core)
+            ok = query.exec()
+            affected = query.numRowsAffected() if ok else 0
+            query.finish()
+
+            if not ok:
+                return -1
+            total += max(int(affected or 0), 0)
+
+        return total
+
     def toggle_mark(self, code: str) -> bool:
-        """切换标记状态，返回切换后是否处于“已标记”。"""
+        """切换标记状态并写入 Concern 字段，返回切换后是否处于“已标记”。"""
         core = _code_core(code)
         if not core:
             return False
 
-        if core in self.marked_codes:
-            self.marked_codes.discard(core)
-            marked = False
-        else:
+        marked = core not in self.marked_codes
+
+        if self.has_concern:
+            affected = self._set_concern([core], 1 if marked else 0)
+            if affected < 0:
+                QMessageBox.warning(
+                    self.view, "标记失败",
+                    f"无法更新 {REALTIME_TABLE} 的 Concern 字段，"
+                    "本次标记状态未改变。")
+                return core in self.marked_codes
+
+        if marked:
             self.marked_codes.add(core)
-            marked = True
+        else:
+            self.marked_codes.discard(core)
 
         # 选中态的系统高亮会盖住标记色，切完标记后取消选中让颜色立即可见
         self.view.clearSelection()
@@ -2532,10 +2660,17 @@ class RealTimeFlowPanel(QObject):
         return marked
 
     def clear_marks(self):
-        """清除全部标记（重新加载数据时也可调用，标记不落库）。"""
-        if self.marked_codes:
-            self.marked_codes.clear()
-            self.view.viewport().update()
+        """清除当前交易日的全部标记（同时把 Concern 置 0）。"""
+        if not self.marked_codes:
+            return
+
+        codes = list(self.marked_codes)
+        if self.has_concern:
+            self._set_concern(codes, 0)
+
+        self.marked_codes.clear()
+        self.view.clearSelection()
+        self.view.viewport().update()
 
     def _show_context_menu(self, pos):
         index = self.view.indexAt(pos)
@@ -2562,7 +2697,7 @@ class RealTimeFlowPanel(QObject):
         is_marked = self.is_marked(code)
         act_mark = menu.addAction("取消标记" if is_marked else "标记")
         act_mark.setData("toggle_mark")
-        act_mark.setToolTip("标记为临时状态，程序退出后不再保留")
+        act_mark.setToolTip("标记会写入 Concern 字段，程序重启后仍然保留")
 
         menu.addSeparator()
 
@@ -5115,7 +5250,11 @@ class Widget(QWidget):
         return REALTIME_SOURCE_SEP.join(parts)
 
     def rebuild_realtime_sources(self, trade_date: str = "") -> int:
-        """按关注表重算指定交易日（默认当前显示日）的 Source 列，返回更新行数。"""
+        """按关注表重算指定交易日的 Source。
+
+        不在任何关注表中的行（Source 无法计算）会从实时表中删除，
+        完成后自动刷新实时数据显示页面。返回更新行数。
+        """
         date = str(trade_date or "").strip()
         if not date:
             date = self._today_iso()
@@ -5123,6 +5262,15 @@ class Widget(QWidget):
         db = self._ensure_write_db()
         if db is None:
             return -1
+
+        # 先按数据库当前内容刷新四套关注集合，避免用过期缓存判断来源
+        for _table, reload_name, _refresh in self.FOCUS_TABLE_SPECS:
+            reload_fn = getattr(self, reload_name, None)
+            if callable(reload_fn):
+                try:
+                    reload_fn()
+                except Exception:
+                    pass
 
         try:
             rows = _query_bound(
@@ -5138,34 +5286,45 @@ class Widget(QWidget):
                 self, "重算来源", f"{REALTIME_TABLE} 中没有 {date} 的数据。")
             return 0
 
-        answer = QMessageBox.question(
-            self, "重算来源",
-            f"将按关注表重算 {date} 的 {len(rows)} 行 Source，是否继续？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return 0
-
-        sql = (
-            'UPDATE "%s" SET "Source" = ? WHERE "TradeDate" = ? AND %s = ?'
-            % (REALTIME_TABLE, CODE_NORM.format(col='"StockCode"'))
-        )
-
-        updated = 0
-        missing = 0
+        # 先分类：能算出 Source 的更新；算不出的删除
+        planned: list[tuple[str, str]] = []
+        orphans: list[str] = []
         for row in rows:
             code = "" if not row or row[0] is None else str(row[0])
             if not code:
                 continue
 
             source = self.focus_source_for(code)
-            if not source:
-                missing += 1
-                continue
+            if source:
+                planned.append((code, source))
+            else:
+                orphans.append(code)
 
+        answer = QMessageBox.question(
+            self, "重算来源",
+            f"将按关注表处理 {date} 的 {len(rows)} 行：\n\n"
+            f"· 更新 Source：{len(planned)} 行\n"
+            f"· 不在任何关注表中，将从实时表删除：{len(orphans)} 行\n\n"
+            f"确定继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return 0
+
+        update_sql = (
+            'UPDATE "%s" SET "Source" = ? WHERE "TradeDate" = ? AND %s = ?'
+            % (REALTIME_TABLE, CODE_NORM.format(col='"StockCode"'))
+        )
+        delete_sql = (
+            'DELETE FROM "%s" WHERE "TradeDate" = ? AND %s = ?'
+            % (REALTIME_TABLE, CODE_NORM.format(col='"StockCode"'))
+        )
+
+        updated = 0
+        for code, source in planned:
             query = QSqlQuery(db)
-            query.prepare(sql)
+            query.prepare(update_sql)
             query.addBindValue(source)
             query.addBindValue(date)
             query.addBindValue(_code_core(code))
@@ -5175,13 +5334,26 @@ class Widget(QWidget):
             if ok and affected > 0:
                 updated += affected
 
+        deleted = 0
+        for code in orphans:
+            query = QSqlQuery(db)
+            query.prepare(delete_sql)
+            query.addBindValue(date)
+            query.addBindValue(_code_core(code))
+            ok = query.exec()
+            affected = query.numRowsAffected() if ok else 0
+            query.finish()
+            if ok and affected > 0:
+                deleted += affected
+
+        # 刷新实时数据显示页面
         if self.realtime_panel is not None:
             self.realtime_panel.load()
 
         QMessageBox.information(
             self, "重算来源",
             f"{date}：已更新 {updated} 行；"
-            f"{missing} 行不在任何关注表中（Source 未改动）。")
+            f"已删除 {deleted} 行（不在任何关注表中）。")
         return updated
 
     # ------------------------- 按来源删除关注记录 -------------------------
