@@ -1949,6 +1949,39 @@ class FocusTypeDelegate(QStyledItemDelegate):
             option.palette.setColor(QPalette.ColorRole.Text, self.NORMAL_FG)
 
 
+class FocusTypeRowDelegate(ThresholdColorDelegate):
+    """按隐藏列 _focus_type 给整行上色：1 = 重点关注（浅橙底）。"""
+
+    IMPORTANT_BG = QColor("#FFE0B2")
+    IMPORTANT_FG = QColor("#8D4E00")
+
+    def __init__(self, parent=None, type_col: int = -1):
+        super().__init__(parent)
+        self.type_col = int(type_col)
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+
+        if option.state & QStyle.StateFlag.State_Selected:
+            return
+        if self.type_col < 0:
+            return
+
+        model = index.model()
+        if model is None or index.row() < 0:
+            return
+
+        try:
+            raw = model.index(index.row(), self.type_col).data()
+            value = int(float(raw)) if raw is not None else 0
+        except (TypeError, ValueError):
+            value = 0
+
+        if value == 1:
+            option.backgroundBrush = QBrush(self.IMPORTANT_BG)
+            option.palette.setColor(QPalette.ColorRole.Text, self.IMPORTANT_FG)
+
+
 class FundFlowQueryModel(QSqlQueryModel):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2632,8 +2665,8 @@ class RealTimeFlowPanel(QObject):
 
         return total
 
-    def toggle_mark(self, code: str) -> bool:
-        """切换标记状态并写入 Concern 字段，返回切换后是否处于“已标记”。"""
+    def toggle_mark(self, code: str, source_text: str = "") -> bool:
+        """切换标记状态：写 Concern，同时把该股票在各关注表中的 FocusType 置 1/0。"""
         core = _code_core(code)
         if not core:
             return False
@@ -2648,6 +2681,14 @@ class RealTimeFlowPanel(QObject):
                     f"无法更新 {REALTIME_TABLE} 的 Concern 字段，"
                     "本次标记状态未改变。")
                 return core in self.marked_codes
+
+        # 同步关注表里的 FocusType（重点关注 1 / 一般关注 0）
+        if self.owner is not None and source_text:
+            try:
+                self.owner.set_focus_type_in_sources(
+                    core, source_text, 1 if marked else 0)
+            except Exception:
+                pass
 
         if marked:
             self.marked_codes.add(core)
@@ -2729,7 +2770,7 @@ class RealTimeFlowPanel(QObject):
         elif action == "history" and owner is not None:
             owner.show_realtime_history(code, name)
         elif action == "toggle_mark":
-            self.toggle_mark(code)
+            self.toggle_mark(code, self._row_source(index.row()))
         elif action == "source" and owner is not None:
             owner.rebuild_realtime_sources(self.trade_date)
         elif action == "remove_source" and owner is not None:
@@ -3207,12 +3248,13 @@ class SimpleFocusPanel(QObject):
     REMOVE_METHOD = ""
     TIP_NAME = ""
 
-    HEADERS = ["_rowid", "关注日期", "股票代码", "股票名称"]
+    HEADERS = ["_rowid", "关注日期", "股票代码", "股票名称", "_focus_type"]
     FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
                     "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
                     "主力资金流入THS(万元)"]
 
     COL_ROWID, COL_DATE, COL_CODE, COL_NAME = 0, 1, 2, 3
+    COL_TYPE = 4
 
     def __init__(self, view_focus: QTableView, view_flow: QTableView,
                  db: QSqlDatabase, owner: "Widget" = None):
@@ -3233,6 +3275,9 @@ class SimpleFocusPanel(QObject):
         view_focus.setModel(self.model_focus)
         view_flow.setModel(self.model_flow)
         view_focus.setColumnHidden(self.COL_ROWID, True)
+        view_focus.setColumnHidden(self.COL_TYPE, True)
+        view_focus.setItemDelegate(
+            FocusTypeRowDelegate(view_focus, self.COL_TYPE))
 
         view_focus.selectionModel().currentRowChanged.connect(self._on_current_changed)
         view_focus.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -3247,15 +3292,18 @@ class SimpleFocusPanel(QObject):
 
         self.refresh()
 
-    def focus_sql(self) -> str:
+    def focus_sql(self, with_type: bool = True) -> str:
+        type_expr = ('COALESCE("FocusType", 0) AS "_focus_type"'
+                     if with_type else '0 AS "_focus_type"')
         return """
             SELECT rowid AS "_rowid",
                    "FocusDate" AS "关注日期",
                    "StockCode" AS "股票代码",
-                   "StockName" AS "股票名称"
+                   "StockName" AS "股票名称",
+                   %s
             FROM "%s"
             ORDER BY "FocusDate" DESC, "StockCode";
-        """ % self.TABLE
+        """ % (type_expr, self.TABLE)
 
     def refresh(self):
         try:
@@ -3270,19 +3318,27 @@ class SimpleFocusPanel(QObject):
 
         try:
             rows = _query_rows(self.db, self.focus_sql())
-        except Exception as exc:
-            self.view_focus.setToolTip(f"读取 {self.TABLE} 失败：{exc}")
-            rows = []
+        except Exception:
+            try:
+                rows = _query_rows(self.db, self.focus_sql(with_type=False))
+            except Exception as exc:
+                self.view_focus.setToolTip(f"读取 {self.TABLE} 失败：{exc}")
+                rows = []
 
         current_code = self._current_code()
 
         self.model_focus.removeRows(0, self.model_focus.rowCount())
         for r in rows:
             rowid, date, code, name = r[0], r[1], r[2], r[3]
+            try:
+                ftype = int(float(r[4])) if len(r) > 4 and r[4] is not None else 0
+            except (TypeError, ValueError):
+                ftype = 0
             values = (rowid if rowid is not None else "",
                       str(date)[:10] if date is not None else "",
                       "" if code is None else str(code),
-                      "" if name is None else str(name))
+                      "" if name is None else str(name),
+                      ftype)
             self.model_focus.appendRow(self._make_items(values))
 
         self._refit()
@@ -5476,6 +5532,50 @@ class Widget(QWidget):
             + "\n".join(details)
             + (f"\n\n该行来源已更新为：{remaining}" if remaining
                else "\n\n该股票已不在任何关注表中。"))
+        return total
+
+    # ------------------------- 关注类型（FocusType）同步 -------------------------
+    def set_focus_type_in_sources(self, code: str, source_text: str,
+                                  focus_type: int) -> int:
+        """把该股票在“来源”列出的关注表中的 FocusType 置为 0/1，返回更新行数。"""
+        code = str(code or "").strip()
+        if not code:
+            return 0
+
+        tables = self.parse_source_tables(source_text)
+        if not tables:
+            return 0
+
+        db = self._ensure_write_db()
+        if db is None:
+            return -1
+
+        core = _code_core(code)
+        sql = 'UPDATE "%s" SET "FocusType" = ? WHERE %s = ?'
+
+        total = 0
+        for table in tables:
+            query = QSqlQuery(db)
+            query.prepare(sql % (table, CODE_NORM.format(col='"StockCode"')))
+            query.addBindValue(int(focus_type))
+            query.addBindValue(core)
+            ok = query.exec()
+            affected = query.numRowsAffected() if ok else 0
+            query.finish()
+            if ok:
+                total += max(int(affected or 0), 0)
+
+        # 刷新对应关注页面（颜色随 FocusType 变化）
+        refresh_map = {name: refresh for name, _reload, refresh
+                       in self.FOCUS_TABLE_SPECS}
+        for table in tables:
+            refresh_fn = getattr(self, refresh_map.get(table, ""), None)
+            if callable(refresh_fn):
+                try:
+                    refresh_fn()
+                except Exception:
+                    pass
+
         return total
 
     def _insert_focus_row(self, db: QSqlDatabase, sql: str, code: str, name: str):
