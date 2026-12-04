@@ -1740,9 +1740,11 @@ class ThresholdColorDelegate(QStyledItemDelegate):
 class RealTimeFlowDelegate(ThresholdColorDelegate):
     """实时资金流：行号 / 代码 / 名称 / 来源之后的数值列按正负着色。
 
-    另外支持“标记”行：被标记的股票整行显示浅黄底。
-    标记状态保存在 IndividuaRealTimeFundFlow_MainForce.Concern（0/1），
-    重新打开程序或刷新页面后依然保留。
+    行底色优先级：
+      1. 选中态（系统高亮）
+      2. 手动标记（Concern = 1）→ 浅黄
+      3. 重点关注（四个关注表中 FocusType = 1）→ 浅橙
+      4. 涨幅列红涨绿跌 / 资金流列正负配色
     """
 
     SKIP_TITLES = (ROW_NO_TITLE, REALTIME_CODE_TITLE,
@@ -1752,9 +1754,15 @@ class RealTimeFlowDelegate(ThresholdColorDelegate):
     MARK_BG = QColor("#FFF59D")     # 浅黄
     MARK_FG = QColor("#4E342E")     # 深褐
 
-    def __init__(self, parent=None, marked_codes: set[str] | None = None):
+    IMPORTANT_BG = QColor("#FFE0B2")   # 浅橙：重点关注
+    IMPORTANT_FG = QColor("#8D4E00")   # 深棕
+
+    def __init__(self, parent=None, marked_codes: set[str] | None = None,
+                 important_codes: set[str] | None = None):
         super().__init__(parent)
         self.marked_codes = marked_codes if marked_codes is not None else set()
+        self.important_codes = (important_codes
+                                if important_codes is not None else set())
         self._rt_code_col = -1
 
     def _first_data_column(self, model) -> int:
@@ -1802,6 +1810,12 @@ class RealTimeFlowDelegate(ThresholdColorDelegate):
         if self.marked_codes and self._row_code(index) in self.marked_codes:
             option.backgroundBrush = QBrush(self.MARK_BG)
             option.palette.setColor(QPalette.ColorRole.Text, self.MARK_FG)
+            return
+
+        # 重点关注（任一关注表 FocusType = 1）：整行浅橙
+        if self.important_codes and self._row_code(index) in self.important_codes:
+            option.backgroundBrush = QBrush(self.IMPORTANT_BG)
+            option.palette.setColor(QPalette.ColorRole.Text, self.IMPORTANT_FG)
             return
 
         model = index.model()
@@ -2314,11 +2328,20 @@ class RealTimeFlowPanel(QObject):
         self.marked_codes: set[str] = set()
         self.has_concern = False
 
+        # 重点关注集合（四个关注表中 FocusType = 1 的股票，由 Widget 维护）
+        self.important_codes: set[str] = (
+            owner.important_codes
+            if owner is not None and hasattr(owner, "important_codes")
+            else set()
+        )
+
         self.model = QStandardItemModel(0, 0, self)
         apply_table_style(view)
         view.setModel(self.model)
         view.setItemDelegate(
-            RealTimeFlowDelegate(view, marked_codes=self.marked_codes))
+            RealTimeFlowDelegate(view,
+                                 marked_codes=self.marked_codes,
+                                 important_codes=self.important_codes))
 
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         view.customContextMenuRequested.connect(self._show_context_menu)
@@ -4575,6 +4598,7 @@ class Widget(QWidget):
         self.rise_focus_codes: set[str] = set()
         self.drop_focus_codes: set[str] = set()
         self.delta_focus_codes: set[str] = set()
+        self.important_codes: set[str] = set()   # 四个关注表中 FocusType = 1 的股票
         self._flow_cache: dict[str, tuple] = {}
 
         self._init_db()
@@ -4585,6 +4609,7 @@ class Widget(QWidget):
             self._reload_rise_focus_codes()
             self._reload_drop_focus_codes()
             self._reload_delta_focus_codes()
+            self._reload_important_codes()
 
             self._setup_individual_fund_flow()
             self.tables = [
@@ -4717,6 +4742,28 @@ class Widget(QWidget):
         self.delta_focus_codes.update(codes)
         self._repaint_tables()
 
+    def _reload_important_codes(self):
+        """重新加载四个关注表中 FocusType = 1 的股票，用于实时表浅橙标记。"""
+        codes: set[str] = set()
+
+        if self.db and self.db.isOpen():
+            for table, _reload, _refresh in self.FOCUS_TABLE_SPECS:
+                try:
+                    rows = _query_rows(
+                        self.db,
+                        'SELECT DISTINCT "StockCode" FROM "%s" '
+                        'WHERE COALESCE("FocusType", 0) = 1' % table)
+                except Exception:
+                    continue
+
+                for r in rows:
+                    if r and r[0] is not None:
+                        codes.add(_code_core(r[0]))
+
+        self.important_codes.clear()
+        self.important_codes.update(codes)
+        self._repaint_tables()
+
     def _repaint_tables(self):
         for table in self.tables:
             table.view.viewport().update()
@@ -4726,6 +4773,8 @@ class Widget(QWidget):
             self.ranking_panel.view_rank.viewport().update()
         if self.delta_panel is not None:
             self.delta_panel.view_delta.viewport().update()
+        if self.realtime_panel is not None:
+            self.realtime_panel.view.viewport().update()
 
     def _setup_finders(self):
         for table in self.tables:
@@ -5647,6 +5696,8 @@ class Widget(QWidget):
             except Exception:
                 pass
 
+        self._reload_important_codes()
+
         self._flow_cache.clear()
 
         # 同步实时表该行的 Source（删除后剩余的关注表）
@@ -5715,6 +5766,9 @@ class Widget(QWidget):
                     refresh_fn()
                 except Exception:
                     pass
+
+        # 实时表的“重点关注”浅橙标记也随之更新
+        self._reload_important_codes()
 
         return total
 
@@ -5825,6 +5879,7 @@ class Widget(QWidget):
             self._reload_focused_codes()
             self.refresh_focus()
             self._flow_cache.clear()
+            self._reload_important_codes()
         return done
 
     def remove_rise_focus(self, rowid, code: str, name: str) -> bool:
@@ -5838,6 +5893,7 @@ class Widget(QWidget):
         if done:
             self._reload_rise_focus_codes()
             self.refresh_rise_focus_panel()
+            self._reload_important_codes()
         return done
 
     def remove_drop_focus(self, rowid, code: str, name: str) -> bool:
@@ -5851,6 +5907,7 @@ class Widget(QWidget):
         if done:
             self._reload_drop_focus_codes()
             self.refresh_drop_focus_panel()
+            self._reload_important_codes()
         return done
 
     def remove_delta_focus(self, rowid, code: str, name: str) -> bool:
@@ -5864,6 +5921,7 @@ class Widget(QWidget):
         if done:
             self._reload_delta_focus_codes()
             self.refresh_delta_focus_panel()
+            self._reload_important_codes()
         return done
 
     def set_focus_type(self, rowid: int, focus_type: int) -> bool:
@@ -5886,6 +5944,7 @@ class Widget(QWidget):
         query.finish()
 
         self.refresh_focus()
+        self._reload_important_codes()
         if affected <= 0:
             QMessageBox.warning(self, "修改关注类型失败", "没有找到对应的记录。")
             return False
@@ -5987,6 +6046,7 @@ class Widget(QWidget):
         self._reload_rise_focus_codes()
         self._reload_drop_focus_codes()
         self._reload_delta_focus_codes()
+        self._reload_important_codes()
         for table in self.tables:
             table.load()
         self.refresh_charts()
