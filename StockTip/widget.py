@@ -111,7 +111,8 @@ FLOW_THS_VIEW = "m_tableViewIndividualFundFlow_THS"
 # Focus Stock（IndividualFundFlow 的第四个子页签）
 FOCUS_SUB_PAGE = "m_tabFocusStockDeviate"
 FOCUS_VIEW_NAME = "m_tableViewFocusStockDeviate"
-FOCUS_COMMENT_VIEW_NAME = "m_tableViewFocusStockDeviateComment"
+FOCUS_FLOW_VIEW_NAME = "m_tableViewFocusStockDeviateFundFlow"
+FOCUS_COMMENT_VIEW_NAME = "m_tableViewFocusStockDeviateComment"   # 旧控件名，兼容用
 LEGACY_FOCUS_TAB_OBJECT = "m_tabFocusStock"
 REMOVE_EMPTY_FOCUS_TAB = True
 
@@ -3735,13 +3736,14 @@ class SimpleFocusPanel(QObject):
     REMOVE_METHOD = ""
     TIP_NAME = ""
 
-    HEADERS = ["_rowid", "关注日期", "股票代码", "股票名称", "_focus_type"]
+    HEADERS = ["行号", "_rowid", "关注日期", "股票代码", "股票名称", "_focus_type"]
     FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
                     "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
                     "主力资金流入THS(万元)"]
 
-    COL_ROWID, COL_DATE, COL_CODE, COL_NAME = 0, 1, 2, 3
-    COL_TYPE = 4
+    COL_NO = 0
+    COL_ROWID, COL_DATE, COL_CODE, COL_NAME = 1, 2, 3, 4
+    COL_TYPE = 5
 
     def __init__(self, view_focus: QTableView, view_flow: QTableView,
                  db: QSqlDatabase, owner: "Widget" = None):
@@ -3783,7 +3785,10 @@ class SimpleFocusPanel(QObject):
         type_expr = ('COALESCE("FocusType", 0) AS "_focus_type"'
                      if with_type else '0 AS "_focus_type"')
         return """
-            SELECT rowid AS "_rowid",
+            SELECT ROW_NUMBER() OVER (
+                       ORDER BY "FocusDate" DESC, "StockCode"
+                   ) AS "行号",
+                   rowid AS "_rowid",
                    "FocusDate" AS "关注日期",
                    "StockCode" AS "股票代码",
                    "StockName" AS "股票名称",
@@ -3815,13 +3820,17 @@ class SimpleFocusPanel(QObject):
         current_code = self._current_code()
 
         self.model_focus.removeRows(0, self.model_focus.rowCount())
-        for r in rows:
-            rowid, date, code, name = r[0], r[1], r[2], r[3]
+        for seq, r in enumerate(rows, start=1):
+            rowid = r[1] if len(r) > 1 else None
+            date = r[2] if len(r) > 2 else None
+            code = r[3] if len(r) > 3 else None
+            name = r[4] if len(r) > 4 else None
             try:
-                ftype = int(float(r[4])) if len(r) > 4 and r[4] is not None else 0
+                ftype = int(float(r[5])) if len(r) > 5 and r[5] is not None else 0
             except (TypeError, ValueError):
                 ftype = 0
-            values = (rowid if rowid is not None else "",
+            values = (seq,
+                      rowid if rowid is not None else "",
                       str(date)[:10] if date is not None else "",
                       "" if code is None else str(code),
                       "" if name is None else str(name),
@@ -3904,6 +3913,13 @@ class SimpleFocusPanel(QObject):
             return
 
         menu = QMenu(self.view_focus)
+
+        act_history = menu.addAction("查看实时历史流向")
+        act_history.setData("realtime_history")
+        act_history.setEnabled(self.owner is not None)
+
+        menu.addSeparator()
+
         act_remove = menu.addAction(self.REMOVE_LABEL)
         act_remove.setData("remove")
 
@@ -3915,7 +3931,9 @@ class SimpleFocusPanel(QObject):
             return
 
         action = chosen.data()
-        if action == "remove" and self.owner is not None and self.REMOVE_METHOD:
+        if action == "realtime_history" and self.owner is not None:
+            self.owner.show_realtime_history(str(code), str(name))
+        elif action == "remove" and self.owner is not None and self.REMOVE_METHOD:
             getattr(self.owner, self.REMOVE_METHOD)(rowid, str(code), str(name))
         elif action == "copy":
             QApplication.clipboard().setText(str(code))
@@ -3935,6 +3953,13 @@ class SimpleFocusPanel(QObject):
     def _refit(self):
         fit_view_to_width(self.view_focus, min_col=52, max_col=220)
         fit_view_to_width(self.view_flow, min_col=84, max_col=230)
+
+        for col in range(self.model_focus.columnCount()):
+            title = str(self.model_focus.headerData(
+                col, Qt.Orientation.Horizontal) or "")
+            if title == ROW_NO_TITLE:
+                self.view_focus.setColumnWidth(col, 52)
+                break
 
     def eventFilter(self, obj, event):
         if obj in (self.view_focus, self.view_flow) and event.type() == QEvent.Type.Resize:
@@ -4448,8 +4473,13 @@ class CommentDialog(QDialog):
 
 # ------------------------- 主关注名单面板 -------------------------
 class FocusStockPanel(QObject):
+    """左表：FocusStock 关注名单；右表：选中股票最近的资金流（XQ / DC / THS）。"""
+
     FOCUS_SQL = """
-        SELECT rowid AS "_rowid",
+        SELECT ROW_NUMBER() OVER (
+                   ORDER BY "FocusType" DESC, "FocusDate" DESC, "StockCode"
+               ) AS "行号",
+               rowid AS "_rowid",
                "FocusDate" AS "关注日期",
                "StockCode" AS "股票代码",
                "StockName" AS "名称",
@@ -4459,58 +4489,41 @@ class FocusStockPanel(QObject):
         ORDER BY "FocusType" DESC, "FocusDate" DESC, "StockCode";
     """
 
-    COMMENT_SQL = """
-        SELECT rowid AS "_rowid",
-               "CommentDate" AS "评论日期",
-               "StockCode"   AS "股票代码",
-               "StockName"   AS "名称",
-               "Comment"     AS "评论"
-        FROM "FocusStockComment"
-        WHERE {code_norm} = {code}
-        ORDER BY "CommentDate" DESC;
-    """
+    FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
+                    "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
+                    "主力资金流入THS(万元)"]
+    FLOW_DAYS = 40
 
-    EMPTY_COMMENT_SQL = """
-        SELECT rowid AS "_rowid",
-               "CommentDate" AS "评论日期",
-               "StockCode"   AS "股票代码",
-               "StockName"   AS "名称",
-               "Comment"     AS "评论"
-        FROM "FocusStockComment"
-        WHERE 1 = 0;
-    """
-
-    def __init__(self, view_focus: QTableView, view_comment: QTableView,
+    def __init__(self, view_focus: QTableView, view_flow: QTableView,
                  db: QSqlDatabase, owner: "Widget"):
         super().__init__(view_focus)
         self.db = db
         self.owner = owner
         self.view_focus = view_focus
-        self.view_comment = view_comment
+        self.view_flow = view_flow
+        self.flow_cutoff = None
 
         self.model_focus = QSqlQueryModel(self)
-        self.model_comment = QSqlQueryModel(self)
-        self._col_code = 2
-        self._col_name = 3
-        self._col_type = 5
+        self.model_flow = QStandardItemModel(0, len(self.FLOW_HEADERS), self)
+        self.model_flow.setHorizontalHeaderLabels(self.FLOW_HEADERS)
+        self._col_code = 3
+        self._col_name = 4
+        self._col_type = 6
+        self._col_rowid = 1
 
-        for view in (view_focus, view_comment):
-            apply_table_style(view, colorize=False)
+        for view in (view_focus, view_flow):
+            apply_table_style(view)
             view.installEventFilter(self)
 
         self.view_focus.setItemDelegate(
             FocusTypeDelegate(self.view_focus, self._focus_type_of))
-        self.view_comment.setWordWrap(True)
 
         view_focus.setModel(self.model_focus)
-        view_comment.setModel(self.model_comment)
+        view_flow.setModel(self.model_flow)
 
         view_focus.selectionModel().currentRowChanged.connect(self._on_current_changed)
         view_focus.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         view_focus.customContextMenuRequested.connect(self._show_context_menu)
-
-        view_comment.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        view_comment.customContextMenuRequested.connect(self._show_comment_menu)
 
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
@@ -4521,12 +4534,20 @@ class FocusStockPanel(QObject):
 
     def _refit(self):
         fit_view_to_width(self.view_focus, min_col=90, max_col=260)
-        fit_view_to_width(self.view_comment, min_col=90, max_col=360)
-        if self.view_comment.wordWrap():
-            self.view_comment.resizeRowsToContents()
+
+        for col in range(self.model_focus.columnCount()):
+            title = str(self.model_focus.headerData(
+                col, Qt.Orientation.Horizontal) or "")
+            if title == ROW_NO_TITLE:
+                self.view_focus.setColumnWidth(col, 56)
+                break
+
+        if self.model_flow.columnCount() > 0:
+            fit_view_to_width(self.view_flow, min_col=84, max_col=230)
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.Resize and obj in (self.view_focus, self.view_comment):
+        if event.type() == QEvent.Type.Resize and obj in (self.view_focus,
+                                                          self.view_flow):
             self._fit_timer.start()
         return super().eventFilter(obj, event)
 
@@ -4543,53 +4564,87 @@ class FocusStockPanel(QObject):
         self._col_code = self._column_index(self.model_focus, CODE_COL_TITLE)
         self._col_name = self._column_index(self.model_focus, NAME_COL_TITLE)
         self._col_type = self._column_index(self.model_focus, "_focus_type")
+        self._col_rowid = self._column_index(self.model_focus, "_rowid")
 
-        self.view_focus.setColumnHidden(0, True)
-        self.view_focus.setColumnHidden(self._col_type, True)
+        if self._col_rowid >= 0:
+            self.view_focus.setColumnHidden(self._col_rowid, True)
+        if self._col_type >= 0:
+            self.view_focus.setColumnHidden(self._col_type, True)
+
+        # 资金流窗口：最近 FLOW_DAYS 个交易日
+        try:
+            dates = _query_bound(
+                self.db,
+                'SELECT DISTINCT "TradeDate" FROM "IndividualFundFlow_DC" '
+                'ORDER BY "TradeDate" DESC LIMIT %d' % int(self.FLOW_DAYS),
+                [])
+            self.flow_cutoff = (str(dates[-1][0])[:10] if dates else None)
+        except Exception:
+            self.flow_cutoff = None
 
         self._refit()
 
         if self.model_focus.rowCount() > 0:
             self.view_focus.selectRow(0)
         else:
-            self._clear_comments()
+            self._render_flow([])
 
-    def reload_comments(self):
+    def reload_flow(self):
+        """外部数据变化后刷新右侧资金流。"""
         index = self.view_focus.currentIndex()
         if index.isValid():
             self._on_current_changed(index, None)
         else:
-            self._clear_comments()
-
-    def _load_comments(self, code: str):
-        sql = self.COMMENT_SQL.format(
-            code=_sql_quote(_code_core(code)),
-            code_norm=_norm('"StockCode"'),
-        )
-        self.model_comment.setQuery(sql, self.db)
-        err = self.model_comment.lastError()
-        if err.isValid():
-            QMessageBox.warning(self.view_comment, "评论查询失败", err.text())
-            return
-
-        while self.model_comment.canFetchMore():
-            self.model_comment.fetchMore()
-
-        self.view_comment.setColumnHidden(0, True)
-        self._refit()
-
-    def _clear_comments(self):
-        self.model_comment.setQuery(self.EMPTY_COMMENT_SQL, self.db)
-        self.view_comment.setColumnHidden(0, True)
-        self._refit()
+            self._render_flow([])
 
     def _on_current_changed(self, current, previous):
         if not current.isValid():
-            self._clear_comments()
+            self._render_flow([])
             return
         model = current.model()
         code = model.index(current.row(), self._col_code).data()
-        self._load_comments("" if code is None else str(code))
+        self._load_flow("" if code is None else str(code))
+
+    # ---------- 右侧资金流 ----------
+    def _load_flow(self, code: str):
+        if not code or not self.flow_cutoff:
+            self._render_flow([])
+            return
+
+        cutoff = str(self.flow_cutoff)[:10]
+        try:
+            sources = _load_flow_sources(self.db, code)
+        except Exception as exc:
+            self._render_flow([])
+            self.view_flow.setToolTip(f"查询资金流失败：{exc}")
+            return
+
+        for table in sources:
+            sources[table] = [r for r in sources[table]
+                              if str(r[0])[:10] >= cutoff]
+
+        merged, counts, _matched = _merge_flows(sources, code)
+        rows = [(m[0], m[3], m[4], m[5], m[6], m[7]) for m in merged]
+        self._render_flow(rows)
+        self.view_flow.setToolTip(
+            f"{code} 最近 {self.FLOW_DAYS} 个交易日（{cutoff} 起）资金流："
+            f"{len(rows)} 行（XQ {counts['XQ']} / DC {counts['DC']} / THS {counts['THS']}）")
+
+    def _render_flow(self, rows: list[tuple]):
+        self.model_flow.removeRows(0, self.model_flow.rowCount())
+        for values in rows:
+            items = []
+            for value in values:
+                item = QStandardItem()
+                if value is not None:
+                    item.setData(value, Qt.ItemDataRole.DisplayRole)
+                item.setEditable(False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                items.append(item)
+            self.model_flow.appendRow(items)
+
+        self.view_flow.viewport().update()
+        self._refit()
 
     def _focus_type_of(self, index) -> int:
         if self._col_type < 0:
@@ -4624,15 +4679,16 @@ class FocusStockPanel(QObject):
             return
 
         row = index.row()
-        rowid = self.model_focus.index(row, 0).data()
+        rowid = (self.model_focus.index(row, self._col_rowid).data()
+                 if self._col_rowid >= 0 else None)
         ftype = self._focus_type_of(index)
 
         menu = QMenu(self.view_focus)
-        act_comment = menu.addAction("Add comment...")
-        act_comment.setData("comment")
-
         act_flow = menu.addAction("显示资金流向（XQ / DC / THS）")
         act_flow.setData("flow")
+
+        act_history = menu.addAction("查看实时历史流向")
+        act_history.setData("realtime_history")
 
         act_toggle = menu.addAction("普通关注" if ftype == 1 else "重点关注")
         act_toggle.setData("toggle")
@@ -4647,43 +4703,16 @@ class FocusStockPanel(QObject):
             return
 
         action = chosen.data()
-        if action == "comment":
-            self.owner.add_comment(code, name)
-        elif action == "flow":
+        if action == "flow":
             self.owner.show_stock_flow(code, name)
+        elif action == "realtime_history":
+            self.owner.show_realtime_history(code, name)
         elif action == "toggle":
             if rowid is not None:
                 self.owner.set_focus_type(int(rowid), 0 if ftype == 1 else 1)
         elif action == "remove":
             self.owner.remove_focus(int(rowid) if rowid is not None else None,
                                     code, name)
-
-    def _show_comment_menu(self, pos):
-        index = self.view_comment.indexAt(pos)
-        if not index.isValid():
-            return
-
-        model = self.model_comment
-        row = index.row()
-
-        rowid = model.index(row, 0).data()
-        comment = model.index(row, 4).data() or ""
-        code = model.index(row, 2).data() or ""
-        name = model.index(row, 3).data() or ""
-
-        if rowid is None:
-            return
-
-        self.view_comment.selectRow(row)
-
-        menu = QMenu(self.view_comment)
-        act_modify = menu.addAction("Modify Comment")
-        act_modify.setData("modify")
-
-        chosen = menu.exec(self.view_comment.viewport().mapToGlobal(pos))
-        if chosen is not None and chosen.data() == "modify":
-            self.owner.modify_comment(int(rowid), str(comment),
-                                      str(code), str(name))
 
     @staticmethod
     def _column_index(model, title: str) -> int:
@@ -5464,17 +5493,22 @@ class Widget(QWidget):
             view_focus = QTableView(sub)
             view_focus.setObjectName(FOCUS_VIEW_NAME)
 
-        view_comment = page.findChild(QTableView, FOCUS_COMMENT_VIEW_NAME)
-        if view_comment is None:
-            view_comment = QTableView(sub)
-            view_comment.setObjectName(FOCUS_COMMENT_VIEW_NAME)
+        view_flow = page.findChild(QTableView, FOCUS_FLOW_VIEW_NAME)
+        if view_flow is None:
+            # 兼容旧 UI：控件仍叫 m_tableViewFocusStockDeviateComment
+            view_flow = page.findChild(QTableView, FOCUS_COMMENT_VIEW_NAME)
+            if view_flow is not None:
+                view_flow.setObjectName(FOCUS_FLOW_VIEW_NAME)
+        if view_flow is None:
+            view_flow = QTableView(sub)
+            view_flow.setObjectName(FOCUS_FLOW_VIEW_NAME)
 
         splitter = sub.findChild(QSplitter)
         if splitter is None:
             splitter = QSplitter(Qt.Orientation.Horizontal, sub)
             self._layout_of(sub).addWidget(splitter)
 
-        for view in (view_focus, view_comment):
+        for view in (view_focus, view_flow):
             if splitter.indexOf(view) < 0:
                 splitter.addWidget(view)
 
@@ -5484,9 +5518,9 @@ class Widget(QWidget):
         splitter.setSizes([400, 660])
 
         view_focus.setMinimumWidth(300)
-        view_comment.setMinimumWidth(450)
+        view_flow.setMinimumWidth(450)
 
-        self.focus_panel = FocusStockPanel(view_focus, view_comment, self.db, self)
+        self.focus_panel = FocusStockPanel(view_focus, view_flow, self.db, self)
         self._drop_legacy_focus_tab()
 
     def _drop_legacy_focus_tab(self):
@@ -6493,7 +6527,7 @@ class Widget(QWidget):
 
         query.finish()
         if self.focus_panel is not None:
-            self.focus_panel.reload_comments()
+            self.focus_panel.reload_flow()
         return True
 
     def modify_comment(self, rowid: int, old_text: str,
@@ -6532,7 +6566,7 @@ class Widget(QWidget):
             return False
 
         if self.focus_panel is not None:
-            self.focus_panel.reload_comments()
+            self.focus_panel.reload_flow()
         return True
 
     # ------------------------- 明细 / 资金流向窗口 -------------------------
