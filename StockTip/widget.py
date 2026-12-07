@@ -4,6 +4,7 @@
 import re
 import sys
 import time
+from datetime import date as _date
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -74,6 +75,21 @@ REALTIME_RISE_COL = "Rise"                # 实时涨幅列（由抓取程序写
 REALTIME_RISE_TITLE = "涨幅(%)"
 REALTIME_CONCERN_COL = "Concern"          # 关注标记：0=不关注，1=关注（持久化到库）
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
+
+# Week Rise 页签（连续周/月上涨 + 近 5 日净流入）
+WEEK_RISE_TAB_TITLE = "Week Rise"
+WEEK_RISE_TAB_OBJECT = "m_tabWeekRiseStock"
+WEEK_RISE_VIEW_NAME = "m_tableViewWeekRiseStock"
+WEEK_RISE_FLOW_VIEW_NAME = "m_tableViewWeekRiseStockFundFlow"
+WEEK_RISE_KEY = "WeekRise"                # Settings.WeekRise：连续上涨周数
+WEEK_RISE_DEFAULT = 2
+MONTH_RISE_KEY = "MonthRise"              # Settings.MonthRise：连续上涨月数
+MONTH_RISE_DEFAULT = 1
+NET_INFLOW_KEY = "NetInflow"              # Settings.NetInflow：近 5 日净流入下限（万元）
+NET_INFLOW_DEFAULT = 2000.0
+NET_INFLOW_DAYS = 5
+WEEK_RISE_MAX_WEEKS = 12                  # 最多展示 12 周
+WEEK_RISE_MAX_MONTHS = 12                 # 最多校验 12 个月
 
 # IndividualFundFlow（外层页签 + 四个子页签）
 FLOW_TAB_TITLE = "IndividualFundFlow"
@@ -1899,6 +1915,24 @@ class DropFocusRowDelegate(ThresholdColorDelegate):
         option.palette.setColor(QPalette.ColorRole.Text, self.FOCUS_FG_NEW)
 
 
+class WeekRiseFocusDelegate(ThresholdColorDelegate):
+    """Week Rise 表：已在 FocusStock 中 → 整行浅绿底。"""
+
+    FOCUS_BG = QColor("#C8E6C9")
+    FOCUS_FG_NEW = QColor("#1B5E20")
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+
+        if option.state & QStyle.StateFlag.State_Selected:
+            return
+        if not self._is_focused_row(index):
+            return
+
+        option.backgroundBrush = QBrush(self.FOCUS_BG)
+        option.palette.setColor(QPalette.ColorRole.Text, self.FOCUS_FG_NEW)
+
+
 class DeltaRowDelegate(ThresholdColorDelegate):
     """Delta 表：已在 DeltaFocusStock 中的股票整行加浅蓝底色。"""
 
@@ -2817,6 +2851,436 @@ class RealTimeFlowPanel(QObject):
         if obj is self.view and event.type() == QEvent.Type.Resize:
             self._fit_timer.start()
         return super().eventFilter(obj, event)
+
+
+# ------------------------- Week Rise 面板 -------------------------
+class WeekRisePanel(QObject):
+    """筛选“连续 N 周上涨 + 连续 M 月上涨 + 近 5 日主力净流入 ≥ X”的股票。
+
+    统计基准为“上一交易日”（严格早于今天的最新交易日），
+    数据来源 IndividualFundFlow_DC。
+    """
+
+    BASE_HEADERS = ["行号", "股票代码", "股票名称", "最新价", "近5日净流入(万元)"]
+    FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
+                    "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
+                    "主力资金流入THS(万元)"]
+    FLOW_DAYS = 40
+
+    COL_CODE, COL_NAME = 1, 2
+
+    def __init__(self, view: QTableView, view_flow: QTableView,
+                 db: QSqlDatabase, owner: "Widget" = None):
+        super().__init__(view)
+        self.view = view
+        self.view_flow = view_flow
+        self.db = db
+        self.owner = owner
+        self.anchor = ""
+        self.weeks = WEEK_RISE_DEFAULT
+        self.months = MONTH_RISE_DEFAULT
+        self.net_min = NET_INFLOW_DEFAULT
+        self.flow_cutoff = None
+
+        self.model = QStandardItemModel(0, 0, self)
+        self.model_flow = QStandardItemModel(0, len(self.FLOW_HEADERS), self)
+        self.model_flow.setHorizontalHeaderLabels(self.FLOW_HEADERS)
+
+        # 与 FocusStock 共享同一集合（Widget 内部就地更新），用于整行标记
+        self.focused_codes: set[str] = (
+            owner.focused_codes
+            if owner is not None and hasattr(owner, "focused_codes")
+            else set()
+        )
+
+        apply_table_style(view)
+        apply_table_style(view_flow)
+        view.setModel(self.model)
+        view_flow.setModel(self.model_flow)
+        view.setItemDelegate(
+            WeekRiseFocusDelegate(view, self.focused_codes))
+
+        view.selectionModel().currentRowChanged.connect(self._on_current_changed)
+
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        view.customContextMenuRequested.connect(self._show_context_menu)
+
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.setInterval(60)
+        self._fit_timer.timeout.connect(self._refit)
+        view.installEventFilter(self)
+        view_flow.installEventFilter(self)
+
+        self.refresh()
+
+    # ---------- 设置读取 ----------
+    def _read_int(self, key: str, default: int) -> int:
+        raw = _read_setting(self.db, key)
+        try:
+            value = int(round(float(raw))) if raw is not None else int(default)
+        except (TypeError, ValueError):
+            value = int(default)
+        return max(1, value)
+
+    def _read_float(self, key: str, default: float) -> float:
+        raw = _read_setting(self.db, key)
+        try:
+            return float(raw) if raw is not None else float(default)
+        except (TypeError, ValueError):
+            return float(default)
+
+    # ---------- 基准日 ----------
+    def _resolve_anchor(self) -> str:
+        today = QDate.currentDate().toString(Qt.DateFormat.ISODate)
+        try:
+            rows = _query_bound(
+                self.db,
+                'SELECT MAX("TradeDate") FROM "IndividualFundFlow_DC" '
+                'WHERE "TradeDate" < ?', [today])
+            value = rows[0][0] if rows and rows[0] else None
+            if value is None:
+                rows = _query_rows(
+                    self.db,
+                    'SELECT MAX("TradeDate") FROM "IndividualFundFlow_DC"')
+                value = rows[0][0] if rows and rows[0] else None
+        except Exception:
+            return ""
+        return "" if value is None else str(value)[:10]
+
+    # ---------- 周期分组 ----------
+    @staticmethod
+    def _week_key(iso: str):
+        try:
+            d = _date.fromisoformat(iso)
+        except ValueError:
+            return None
+        year, week, _weekday = d.isocalendar()
+        return year, week
+
+    @staticmethod
+    def _month_key(iso: str):
+        try:
+            d = _date.fromisoformat(iso)
+        except ValueError:
+            return None
+        return d.year, d.month
+
+    @staticmethod
+    def _last_changes(series: list[tuple[str, float]], count: int):
+        """series 为 [(日期, 收盘价)] 升序；返回最近 count 期的环比涨幅（最近在前）。"""
+        if count <= 0 or len(series) < count + 1:
+            return None
+
+        changes = []
+        for i in range(len(series) - 1, len(series) - 1 - count, -1):
+            prev_price = series[i - 1][1]
+            cur_price = series[i][1]
+            if prev_price is None or cur_price is None or prev_price <= 0:
+                return None
+            changes.append((cur_price - prev_price) * 100.0 / prev_price)
+        return changes
+
+    # ---------- 筛选 ----------
+    def refresh(self):
+        self.weeks = min(self._read_int(WEEK_RISE_KEY, WEEK_RISE_DEFAULT),
+                         WEEK_RISE_MAX_WEEKS)
+        self.months = min(self._read_int(MONTH_RISE_KEY, MONTH_RISE_DEFAULT),
+                          WEEK_RISE_MAX_MONTHS)
+        self.net_min = self._read_float(NET_INFLOW_KEY, NET_INFLOW_DEFAULT)
+
+        anchor = self._resolve_anchor()
+        self.anchor = anchor
+        if not anchor:
+            self._render([], [])
+            self._render_flow([])
+            self.view.setToolTip("IndividualFundFlow_DC 表为空")
+            return
+
+        anchor_q = QDate.fromString(anchor, Qt.DateFormat.ISODate)
+        cutoff = anchor_q.addDays(
+            -(self.weeks * 7 + self.months * 31 + 45)).toString(
+                Qt.DateFormat.ISODate)
+
+        # 最近 NET_INFLOW_DAYS 个交易日（含基准日）
+        try:
+            day_rows = _query_bound(
+                self.db,
+                'SELECT DISTINCT "TradeDate" FROM "IndividualFundFlow_DC" '
+                'WHERE "TradeDate" <= ? ORDER BY "TradeDate" DESC LIMIT ?',
+                [anchor, int(NET_INFLOW_DAYS)])
+        except Exception as exc:
+            self._render([], [])
+            self._render_flow([])
+            self.view.setToolTip(f"读取交易日失败：{exc}")
+            return
+
+        recent_days = [str(r[0])[:10] for r in day_rows if r and r[0] is not None]
+        if not recent_days:
+            self._render([], [])
+            self._render_flow([])
+            self.view.setToolTip(f"{anchor} 之前没有交易日数据")
+            return
+
+        # 右侧资金流：截至基准日的最近 FLOW_DAYS 个交易日
+        try:
+            flow_rows = _query_bound(
+                self.db,
+                'SELECT DISTINCT "TradeDate" FROM "IndividualFundFlow_DC" '
+                'WHERE "TradeDate" <= ? ORDER BY "TradeDate" DESC LIMIT ?',
+                [anchor, int(self.FLOW_DAYS)])
+            self.flow_cutoff = (str(flow_rows[-1][0])[:10]
+                                if flow_rows else anchor)
+        except Exception:
+            self.flow_cutoff = anchor
+
+        sql = (
+            'SELECT "TradeDate", "StockCode", "StockName", "Price", '
+            '"FundFlow_MainForce" FROM "IndividualFundFlow_DC" '
+            'WHERE "TradeDate" >= ? AND "TradeDate" <= ? '
+            'ORDER BY "StockCode", "TradeDate"'
+        )
+        try:
+            rows = _query_bound(self.db, sql, [cutoff, anchor])
+        except Exception as exc:
+            self._render([], [])
+            self._render_flow([])
+            self.view.setToolTip(f"查询失败：{exc}")
+            return
+
+        recent_set = set(recent_days)
+
+        by_code: dict[str, list[tuple]] = {}
+        for r in rows:
+            date_text = str(r[0])[:10] if r[0] is not None else ""
+            if not date_text:
+                continue
+            core = _code_core(r[1])
+            if not core:
+                continue
+            by_code.setdefault(core, []).append(
+                (date_text, str(r[1]), r[2] or "", r[3], r[4]))
+
+        results = []
+        for core, points in by_code.items():
+            points.sort(key=lambda p: p[0])
+
+            if points[-1][0] != anchor:
+                continue          # 基准日没有交易（停牌等），跳过
+
+            price_anchor = points[-1][3]
+            try:
+                price_anchor = float(price_anchor)
+            except (TypeError, ValueError):
+                continue
+            if price_anchor <= 0:
+                continue
+
+            weekly: dict[tuple, tuple] = {}
+            monthly: dict[tuple, tuple] = {}
+            flow_by_date: dict[str, float] = {}
+
+            for day, _raw, _name, price, flow in points:
+                try:
+                    price_value = float(price)
+                except (TypeError, ValueError):
+                    price_value = None
+
+                wk = self._week_key(day)
+                if wk is not None and price_value is not None:
+                    weekly[wk] = (day, price_value)
+
+                mk = self._month_key(day)
+                if mk is not None and price_value is not None:
+                    monthly[mk] = (day, price_value)
+
+                try:
+                    flow_by_date[day] = float(flow or 0.0)
+                except (TypeError, ValueError):
+                    flow_by_date[day] = 0.0
+
+            week_series = [weekly[k] for k in sorted(weekly)]
+            month_series = [monthly[k] for k in sorted(monthly)]
+
+            week_changes = self._last_changes(week_series, self.weeks)
+            if week_changes is None or any(c <= 0 for c in week_changes):
+                continue
+
+            month_changes = self._last_changes(month_series, self.months)
+            if month_changes is None or any(c <= 0 for c in month_changes):
+                continue
+
+            net_sum = sum(flow_by_date.get(d, 0.0) for d in recent_days)
+            if net_sum < self.net_min:
+                continue
+
+            results.append((
+                points[-1][1], points[-1][2], price_anchor, net_sum,
+                week_changes, month_changes,
+            ))
+
+        results.sort(key=lambda item: item[3], reverse=True)
+
+        headers = list(self.BASE_HEADERS) + [
+            "周涨幅%d" % i for i in range(1, self.weeks + 1)]
+
+        data = []
+        for seq, (code, name, price, net_sum, week_changes, _m) in enumerate(
+                results, start=1):
+            values = [seq, code, name, round(price, 2), round(net_sum, 2)]
+            values += [round(c, 2) for c in week_changes]
+            data.append(tuple(values))
+
+        self._render(headers, data)
+        self.view.setToolTip(
+            f"基准日 {anchor}（上一交易日）；条件：连续 {self.weeks} 周上涨、"
+            f"连续 {self.months} 月上涨、近 {NET_INFLOW_DAYS} 日主力净流入 ≥ "
+            f"{self.net_min:g} 万元；命中 {len(data)} 只；"
+            f"周涨幅1 = 最近一周（截至 {anchor}）的环比涨幅")
+
+        if self.model.rowCount() > 0:
+            self.view.selectRow(0)
+        else:
+            self._render_flow([])
+
+    # ---------- 右侧资金流 ----------
+    def _current_code(self) -> str:
+        index = self.view.currentIndex()
+        if not index.isValid():
+            return ""
+        code = self.model.index(index.row(), self.COL_CODE).data()
+        return "" if code is None else str(code)
+
+    def _on_current_changed(self, current, previous):
+        if not current.isValid():
+            self._render_flow([])
+            return
+        code = self.model.index(current.row(), self.COL_CODE).data()
+        self._load_flow("" if code is None else str(code))
+
+    def _load_flow(self, code: str):
+        if not code or not self.flow_cutoff:
+            self._render_flow([])
+            return
+
+        cutoff = str(self.flow_cutoff)[:10]
+        try:
+            sources = _load_flow_sources(self.db, code)
+        except Exception as exc:
+            self._render_flow([])
+            self.view_flow.setToolTip(f"查询资金流失败：{exc}")
+            return
+
+        for table in sources:
+            sources[table] = [r for r in sources[table]
+                              if str(r[0])[:10] >= cutoff]
+
+        merged, counts, _matched = _merge_flows(sources, code)
+        rows = [(m[0], m[3], m[4], m[5], m[6], m[7]) for m in merged]
+        self._render_flow(rows)
+        self.view_flow.setToolTip(
+            f"{code} 最近 {self.FLOW_DAYS} 个交易日（{cutoff} 起）资金流："
+            f"{len(rows)} 行（XQ {counts['XQ']} / DC {counts['DC']} / THS {counts['THS']}）")
+
+    def _render_flow(self, rows: list[tuple]):
+        self.model_flow.removeRows(0, self.model_flow.rowCount())
+        for values in rows:
+            items = []
+            for value in values:
+                item = QStandardItem()
+                if value is not None:
+                    item.setData(value, Qt.ItemDataRole.DisplayRole)
+                item.setEditable(False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                items.append(item)
+            self.model_flow.appendRow(items)
+
+        self.view_flow.viewport().update()
+        self._refit()
+
+    # ---------- 渲染 ----------
+    def _render(self, headers: list[str], rows: list[tuple]):
+        self.model.clear()
+        if headers:
+            self.model.setColumnCount(len(headers))
+            self.model.setHorizontalHeaderLabels(headers)
+        else:
+            self.model.setColumnCount(0)
+
+        for row in rows:
+            items = []
+            for value in row:
+                item = QStandardItem()
+                if value is not None:
+                    item.setData(value, Qt.ItemDataRole.DisplayRole)
+                item.setEditable(False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                items.append(item)
+            if items:
+                self.model.appendRow(items)
+
+        self._refit()
+
+    def _refit(self):
+        if self.model.columnCount() > 0:
+            fit_view_to_width(self.view, min_col=64, max_col=180)
+        if self.model_flow.columnCount() > 0:
+            fit_view_to_width(self.view_flow, min_col=84, max_col=230)
+
+    def eventFilter(self, obj, event):
+        if obj in (self.view, self.view_flow) and event.type() == QEvent.Type.Resize:
+            self._fit_timer.start()
+        return super().eventFilter(obj, event)
+
+    # ---------- 右键菜单 ----------
+    def _row_code_name(self, row: int):
+        model = self.model
+        if row < 0 or model.columnCount() == 0:
+            return "", ""
+        code = model.index(row, 1).data()
+        name = model.index(row, 2).data() or ""
+        return ("" if code is None else str(code)), ("" if name is None else str(name))
+
+    def _show_context_menu(self, pos):
+        index = self.view.indexAt(pos)
+        if not index.isValid():
+            return
+
+        code, name = self._row_code_name(index.row())
+        if not code:
+            return
+
+        self.view.selectRow(index.row())
+        owner = self.owner
+
+        menu = QMenu(self.view)
+
+        act_flow = menu.addAction("查看资金流向（XQ / DC / THS）")
+        act_flow.setData("flow")
+        act_flow.setEnabled(owner is not None)
+
+        act_copy = menu.addAction("复制股票代码")
+        act_copy.setData("copy")
+
+        menu.addSeparator()
+
+        already = owner is not None and owner.is_focused(code)
+        act_focus = menu.addAction("已在今日关注名单中" if already else "Add Focus")
+        act_focus.setData("focus")
+        act_focus.setEnabled(not already and owner is not None)
+
+        chosen = menu.exec(self.view.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+
+        action = chosen.data()
+        if action == "flow" and owner is not None:
+            owner.show_stock_flow(code, name)
+        elif action == "copy":
+            QApplication.clipboard().setText(code)
+        elif action == "focus" and owner is not None:
+            if owner.add_focus(code, name):
+                self.view.viewport().update()
 
 
 # ------------------------- 涨停 / 跌停明细面板 -------------------------
@@ -4590,6 +5054,7 @@ class Widget(QWidget):
         self.delta_focus_panel: DeltaFocusPanel | None = None
         self.focus_panel: FocusStockPanel | None = None
         self.realtime_panel: RealTimeFlowPanel | None = None
+        self.week_rise_panel: WeekRisePanel | None = None
         self._detail_dialogs = []
         self.chart_ratio: QChartView | None = None
         self.chart_limit: QChartView | None = None
@@ -4626,6 +5091,7 @@ class Widget(QWidget):
             self._setup_delta_focus_tab()
             self._setup_focus_tab()
             self._setup_realtime_tab()
+            self._setup_week_rise_tab()
             self._setup_finders()
 
         QShortcut(QKeySequence("F5"), self, activated=self.reload_all)
@@ -4775,6 +5241,8 @@ class Widget(QWidget):
             self.delta_panel.view_delta.viewport().update()
         if self.realtime_panel is not None:
             self.realtime_panel.view.viewport().update()
+        if self.week_rise_panel is not None:
+            self.week_rise_panel.view.viewport().update()
 
     def _setup_finders(self):
         for table in self.tables:
@@ -4803,6 +5271,9 @@ class Widget(QWidget):
 
         if self.realtime_panel is not None:
             self.finders.append(TableFinder(self.realtime_panel.view, self))
+
+        if self.week_rise_panel is not None:
+            self.finders.append(TableFinder(self.week_rise_panel.view, self))
 
         shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self)
         shortcut.activated.connect(self._on_find_shortcut)
@@ -4912,6 +5383,49 @@ class Widget(QWidget):
     def refresh_realtime_panel(self):
         if self.realtime_panel is not None:
             self.realtime_panel.load()
+
+    # ------------------------- Week Rise 页签 -------------------------
+    def _setup_week_rise_tab(self):
+        main = self.ui.m_tabWidgetMain
+        page = self._find_tab_page(main, WEEK_RISE_TAB_TITLE,
+                                   WEEK_RISE_TAB_OBJECT)
+        if page is None:
+            page = QWidget()
+            page.setObjectName(WEEK_RISE_TAB_OBJECT)
+            main.addTab(page, WEEK_RISE_TAB_TITLE)
+
+        view = page.findChild(QTableView, WEEK_RISE_VIEW_NAME)
+        if view is None:
+            view = QTableView(page)
+            view.setObjectName(WEEK_RISE_VIEW_NAME)
+
+        view_flow = page.findChild(QTableView, WEEK_RISE_FLOW_VIEW_NAME)
+        if view_flow is None:
+            view_flow = QTableView(page)
+            view_flow.setObjectName(WEEK_RISE_FLOW_VIEW_NAME)
+
+        splitter = page.findChild(QSplitter)
+        if splitter is None:
+            splitter = QSplitter(Qt.Orientation.Horizontal, page)
+            self._layout_of(page).addWidget(splitter)
+
+        for item in (view, view_flow):
+            if splitter.indexOf(item) < 0:
+                splitter.addWidget(item)
+
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 4)
+        splitter.setSizes([520, 660])
+
+        view.setMinimumWidth(360)
+        view_flow.setMinimumWidth(440)
+
+        self.week_rise_panel = WeekRisePanel(view, view_flow, self.db, self)
+
+    def refresh_week_rise_panel(self):
+        if self.week_rise_panel is not None:
+            self.week_rise_panel.refresh()
 
     def show_realtime_history(self, code: str, name: str):
         meta = self.realtime_panel.meta if self.realtime_panel is not None else None
@@ -6058,6 +6572,7 @@ class Widget(QWidget):
         self.refresh_delta_focus_panel()
         self.refresh_focus()
         self.refresh_realtime_panel()
+        self.refresh_week_rise_panel()
         for finder in self.finders:
             finder.refresh()
 

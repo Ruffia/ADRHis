@@ -15,8 +15,8 @@ from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QCursor,
     QFont, QFontDatabase, QGradient, QIcon,
     QImage, QKeySequence, QLinearGradient, QPainter,
     QPalette, QPixmap, QRadialGradient, QTransform)
-from PySide6.QtWidgets import (QApplication, QHeaderView, QSizePolicy, QTabWidget,
-    QTableView, QWidget)
+from PySide6.QtWidgets import (QApplication, QHeaderView, QPushButton, QSizePolicy,
+    QTabWidget, QTableView, QWidget)
 
 class Ui_m_MainUI(object):
     def setupUi(self, m_MainUI):
@@ -110,6 +110,15 @@ class Ui_m_MainUI(object):
         self.m_tableViewDrop2LimitFocusStockFundFlow.setGeometry(QRect(314, 7, 761, 610))
         self.m_tabWidgetDrop2Limit.addTab(self.m_tabDrop2LimitFocusStock, "")
         self.m_tabWidgetMain.addTab(self.m_tabDrop2Limit, "")
+        self.m_tabWeekRiseStock = QWidget()
+        self.m_tabWeekRiseStock.setObjectName(u"m_tabWeekRiseStock")
+        self.m_tableViewWeekRiseStock = QTableView(self.m_tabWeekRiseStock)
+        self.m_tableViewWeekRiseStock.setObjectName(u"m_tableViewWeekRiseStock")
+        self.m_tableViewWeekRiseStock.setGeometry(QRect(3, 2, 361, 650))
+        self.m_tableViewWeekRiseStockFundFlow = QTableView(self.m_tabWeekRiseStock)
+        self.m_tableViewWeekRiseStockFundFlow.setObjectName(u"m_tableViewWeekRiseStockFundFlow")
+        self.m_tableViewWeekRiseStockFundFlow.setGeometry(QRect(379, 5, 700, 640))
+        self.m_tabWidgetMain.addTab(self.m_tabWeekRiseStock, "")
         self.m_tabDeltaStrategyMain = QWidget()
         self.m_tabDeltaStrategyMain.setObjectName(u"m_tabDeltaStrategyMain")
         self.m_tabWidgetDeltaStrategy = QTabWidget(self.m_tabDeltaStrategyMain)
@@ -138,7 +147,10 @@ class Ui_m_MainUI(object):
         self.m_tabRealTimeFundFlow.setObjectName(u"m_tabRealTimeFundFlow")
         self.m_tableViewIndividualRealTimeFundFlow = QTableView(self.m_tabRealTimeFundFlow)
         self.m_tableViewIndividualRealTimeFundFlow.setObjectName(u"m_tableViewIndividualRealTimeFundFlow")
-        self.m_tableViewIndividualRealTimeFundFlow.setGeometry(QRect(0, 0, 1081, 651))
+        self.m_tableViewIndividualRealTimeFundFlow.setGeometry(QRect(0, 0, 1081, 621))
+        self.m_btnRefresh = QPushButton(self.m_tabRealTimeFundFlow)
+        self.m_btnRefresh.setObjectName(u"m_btnRefresh")
+        self.m_btnRefresh.setGeometry(QRect(450, 630, 75, 23))
         self.m_tabWidgetMain.addTab(self.m_tabRealTimeFundFlow, "")
         self.m_tabMarketTemperature = QWidget()
         self.m_tabMarketTemperature.setObjectName(u"m_tabMarketTemperature")
@@ -155,7 +167,7 @@ class Ui_m_MainUI(object):
 
         self.retranslateUi(m_MainUI)
 
-        self.m_tabWidgetMain.setCurrentIndex(4)
+        self.m_tabWidgetMain.setCurrentIndex(3)
         self.m_tabWidgetIndividualFundFlow.setCurrentIndex(2)
         self.m_tabWidgetRise2LimitRecentDays.setCurrentIndex(2)
         self.m_tabWidgetDrop2Limit.setCurrentIndex(1)
@@ -180,9 +192,11 @@ class Ui_m_MainUI(object):
         self.m_tabWidgetDrop2Limit.setTabText(self.m_tabWidgetDrop2Limit.indexOf(self.m_tabDrop2LimitRecentDays), QCoreApplication.translate("m_MainUI", u"Drop2Limit Recent Days", None))
         self.m_tabWidgetDrop2Limit.setTabText(self.m_tabWidgetDrop2Limit.indexOf(self.m_tabDrop2LimitFocusStock), QCoreApplication.translate("m_MainUI", u"Drop2Limit Focus Stock", None))
         self.m_tabWidgetMain.setTabText(self.m_tabWidgetMain.indexOf(self.m_tabDrop2Limit), QCoreApplication.translate("m_MainUI", u"Drop 2 Limit", None))
+        self.m_tabWidgetMain.setTabText(self.m_tabWidgetMain.indexOf(self.m_tabWeekRiseStock), QCoreApplication.translate("m_MainUI", u"Week Rise", None))
         self.m_tabWidgetDeltaStrategy.setTabText(self.m_tabWidgetDeltaStrategy.indexOf(self.m_tabDeltaStrategy), QCoreApplication.translate("m_MainUI", u"Delta", None))
         self.m_tabWidgetDeltaStrategy.setTabText(self.m_tabWidgetDeltaStrategy.indexOf(self.m_tabDeltaStockFocus), QCoreApplication.translate("m_MainUI", u"Delta Stock Focus", None))
         self.m_tabWidgetMain.setTabText(self.m_tabWidgetMain.indexOf(self.m_tabDeltaStrategyMain), QCoreApplication.translate("m_MainUI", u"Delta Strategy", None))
+        self.m_btnRefresh.setText(QCoreApplication.translate("m_MainUI", u"Refresh", None))
         self.m_tabWidgetMain.setTabText(self.m_tabWidgetMain.indexOf(self.m_tabRealTimeFundFlow), QCoreApplication.translate("m_MainUI", u"RealTime", None))
         self.m_tabWidgetMarketTeperature.setTabText(self.m_tabWidgetMarketTeperature.indexOf(self.m_tabRisePercent), QCoreApplication.translate("m_MainUI", u"Rise Percent", None))
         self.m_tabWidgetMarketTeperature.setTabText(self.m_tabWidgetMarketTeperature.indexOf(self.m_tabRise2LimitStatistics), QCoreApplication.translate("m_MainUI", u"Rise2Limit Statistics", None))
