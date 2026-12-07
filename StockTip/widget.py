@@ -122,6 +122,11 @@ LIMIT_RECENT_SUB_TITLE = "Recent Days"
 LIMIT_SHOW_DAYS = 5
 LIMIT_PRICE_MAX = 45.0
 
+# Rise2Limit Recent Days：左表（可选新控件名）+ 右侧资金流
+RISE_RECENT_VIEW_NAME = "m_tableViewRise2LimitRecentDays"
+RISE_RECENT_FLOW_VIEW_NAME = "m_tableViewRise2LimitRecentDaysStockFundFlow"
+RISE_RECENT_FLOW_DAYS = 40
+
 # Drop 2 Limit 的天数从 Settings 读取
 LIMIT_DAYS_KEY = "Drop2LimitDays"
 LIMIT_DAYS_DEFAULT = 5
@@ -3291,24 +3296,44 @@ class LimitStocksPanel(QObject):
         "价格", "涨幅(%)",
         "主力资金流入XQ(万元)", "主力资金流入DC(万元)", "主力资金流入THS(万元)",
     ]
+    HEADERS_COMPACT = [
+        "行号", "交易日期", "股票代码", "股票名称", "价格", "涨幅(%)",
+    ]
+    FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
+                    "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
+                    "主力资金流入THS(万元)"]
+    FLOW_DAYS = 40
 
     COL_NO, COL_DATE, COL_CODE, COL_NAME = 0, 1, 2, 3
     COL_PRICE, COL_RISE, COL_XQ, COL_DC, COL_THS = 4, 5, 6, 7, 8
 
     def __init__(self, view: QTableView, db: QSqlDatabase, direction: str,
-                 owner: "Widget" = None):
+                 owner: "Widget" = None, view_flow: QTableView | None = None):
         super().__init__(view)
         self.view = view
+        self.view_flow = view_flow
         self.db = db
         self.direction = direction
         self.owner = owner
         self.show_days = int(LIMIT_SHOW_DAYS)
+        self.flow_cutoff = None
+        self.compact = view_flow is not None
 
-        self.model = QStandardItemModel(0, len(self.HEADERS), self)
-        self.model.setHorizontalHeaderLabels(self.HEADERS)
+        headers = self.HEADERS_COMPACT if self.compact else self.HEADERS
+        self.model = QStandardItemModel(0, len(headers), self)
+        self.model.setHorizontalHeaderLabels(headers)
 
         apply_table_style(view)
         view.setModel(self.model)
+
+        self.model_flow = None
+        if self.compact:
+            self.model_flow = QStandardItemModel(0, len(self.FLOW_HEADERS), self)
+            self.model_flow.setHorizontalHeaderLabels(self.FLOW_HEADERS)
+            apply_table_style(view_flow)
+            view_flow.setModel(self.model_flow)
+            view.selectionModel().currentRowChanged.connect(self._on_current_changed)
+            view_flow.installEventFilter(self)
 
         self.rise_focus_codes: set[str] = (
             owner.rise_focus_codes
@@ -3366,6 +3391,18 @@ class LimitStocksPanel(QObject):
         cutoff = str(dates[-1][0])[:10]
         recent_dates = {str(d[0])[:10] for d in dates}
 
+        if self.compact:
+            try:
+                flow_rows = _query_bound(
+                    self.db,
+                    'SELECT DISTINCT "TradeDate" FROM "IndividualFundFlow_DC" '
+                    'ORDER BY "TradeDate" DESC LIMIT %d' % int(self.FLOW_DAYS),
+                    [])
+                self.flow_cutoff = (str(flow_rows[-1][0])[:10]
+                                    if flow_rows else cutoff)
+            except Exception:
+                self.flow_cutoff = cutoff
+
         if self.direction == "up":
             cond, order = '>= 9.8', '"Rise" DESC'
         else:
@@ -3403,18 +3440,30 @@ class LimitStocksPanel(QObject):
                 self._render([])
                 return
 
-        xq_map = self._flow_map(XQ_TABLE, cutoff)
-        ths_map = self._flow_map(THS_TABLE, cutoff)
-
         rows = []
-        for seq, r in enumerate(dc_rows, start=1):
-            date = str(r[0])[:10]
-            code, name, price, rise, dc_flow = r[1], r[2], r[3], r[4], r[5]
-            key = (date, _code_core(code))
-            rows.append((seq, date, code, name, price, rise,
-                         xq_map.get(key), dc_flow, ths_map.get(key)))
+        if self.compact:
+            for seq, r in enumerate(dc_rows, start=1):
+                date = str(r[0])[:10]
+                code, name, price, rise = r[1], r[2], r[3], r[4]
+                rows.append((seq, date, code, name, price, rise))
+        else:
+            xq_map = self._flow_map(XQ_TABLE, cutoff)
+            ths_map = self._flow_map(THS_TABLE, cutoff)
+
+            for seq, r in enumerate(dc_rows, start=1):
+                date = str(r[0])[:10]
+                code, name, price, rise, dc_flow = r[1], r[2], r[3], r[4], r[5]
+                key = (date, _code_core(code))
+                rows.append((seq, date, code, name, price, rise,
+                             xq_map.get(key), dc_flow, ths_map.get(key)))
 
         self._render(rows)
+
+        if self.compact:
+            if self.model.rowCount() > 0:
+                self.view.selectRow(0)
+            else:
+                self._render_flow([])
         label = "涨停" if self.direction == "up" else "跌停"
         focus_note = ("浅绿底 = 已在 Rise2LimitFocusStock"
                       if self.direction == "up"
@@ -3422,10 +3471,11 @@ class LimitStocksPanel(QObject):
         extra = ""
         if self.direction == "down":
             extra = f"，天数来自 Settings.{LIMIT_DAYS_KEY}"
+        flow_note = "" if self.compact else "（XQ / DC / THS 三列资金流）"
         self.view.setToolTip(
             f"最近 {len(recent_dates)} 个交易日（{cutoff} 起）{label}、"
             f"价格 ≤ {LIMIT_PRICE_MAX:g}：{len(rows)} 行"
-            f"（XQ / DC / THS 三列资金流）{extra}（{focus_note}）")
+            f"{flow_note}{extra}（{focus_note}）")
 
     def _flow_map(self, table: str, cutoff: str) -> dict[tuple, object]:
         try:
@@ -3451,6 +3501,61 @@ class LimitStocksPanel(QObject):
                 items.append(item)
             self.model.appendRow(items)
 
+        self._refit()
+
+    # ---------- 右侧资金流（紧凑模式） ----------
+    def _on_current_changed(self, current, previous):
+        if not self.compact:
+            return
+        if not current.isValid():
+            self._render_flow([])
+            return
+        code = self.model.index(current.row(), self.COL_CODE).data()
+        self._load_flow("" if code is None else str(code))
+
+    def _load_flow(self, code: str):
+        if not self.compact:
+            return
+        if not code or not self.flow_cutoff:
+            self._render_flow([])
+            return
+
+        cutoff = str(self.flow_cutoff)[:10]
+        try:
+            sources = _load_flow_sources(self.db, code)
+        except Exception as exc:
+            self._render_flow([])
+            self.view_flow.setToolTip(f"查询资金流失败：{exc}")
+            return
+
+        for table in sources:
+            sources[table] = [r for r in sources[table]
+                              if str(r[0])[:10] >= cutoff]
+
+        merged, counts, _matched = _merge_flows(sources, code)
+        rows = [(m[0], m[3], m[4], m[5], m[6], m[7]) for m in merged]
+        self._render_flow(rows)
+        self.view_flow.setToolTip(
+            f"{code} 最近 {self.FLOW_DAYS} 个交易日（{cutoff} 起）资金流："
+            f"{len(rows)} 行（XQ {counts['XQ']} / DC {counts['DC']} / THS {counts['THS']}）")
+
+    def _render_flow(self, rows: list[tuple]):
+        if self.model_flow is None:
+            return
+
+        self.model_flow.removeRows(0, self.model_flow.rowCount())
+        for values in rows:
+            items = []
+            for value in values:
+                item = QStandardItem()
+                if value is not None:
+                    item.setData(value, Qt.ItemDataRole.DisplayRole)
+                item.setEditable(False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                items.append(item)
+            self.model_flow.appendRow(items)
+
+        self.view_flow.viewport().update()
         self._refit()
 
     def _show_context_menu(self, pos):
@@ -3518,9 +3623,11 @@ class LimitStocksPanel(QObject):
 
     def _refit(self):
         fit_view_to_width(self.view, min_col=80, max_col=230)
+        if self.model_flow is not None and self.model_flow.columnCount() > 0:
+            fit_view_to_width(self.view_flow, min_col=84, max_col=230)
 
     def eventFilter(self, obj, event):
-        if obj is self.view and event.type() == QEvent.Type.Resize:
+        if obj in (self.view, self.view_flow) and event.type() == QEvent.Type.Resize:
             self._fit_timer.start()
         return super().eventFilter(obj, event)
 
@@ -5716,10 +5823,54 @@ class Widget(QWidget):
                 main.addTab(page, title)
 
             inner = self._ensure_inner_tab(page, page_name)
+
+            if direction == "up":
+                # UI 里可能把左表改名为 m_tableViewRise2LimitRecentDays
+                if page.findChild(QTableView, RISE_RECENT_VIEW_NAME) is not None:
+                    view_name = RISE_RECENT_VIEW_NAME
+
             view = self._place_limit_view(page, inner, view_name)
 
+            view_flow = None
+            if direction == "up":
+                view_flow = self._setup_rise_recent_flow(page, inner, view)
+
             self.limit_panels.append(
-                LimitStocksPanel(view, self.db, direction, self))
+                LimitStocksPanel(view, self.db, direction, self, view_flow))
+
+    def _setup_rise_recent_flow(self, page: QWidget, inner: QTabWidget | None,
+                                view: QTableView) -> QTableView:
+        """为 Rise2Limit Recent Days 在左表右侧挂一个资金流表。"""
+        target = view.parentWidget()
+        if target is None or target is page:
+            target = self._first_sub_page(inner) if inner is not None else page
+
+        view_flow = target.findChild(QTableView, RISE_RECENT_FLOW_VIEW_NAME)
+        if view_flow is None:
+            view_flow = page.findChild(QTableView, RISE_RECENT_FLOW_VIEW_NAME)
+        if view_flow is None:
+            view_flow = QTableView(target)
+            view_flow.setObjectName(RISE_RECENT_FLOW_VIEW_NAME)
+
+        layout = self._layout_of(target)
+
+        splitter = target.findChild(QSplitter)
+        if splitter is None:
+            splitter = QSplitter(Qt.Orientation.Horizontal, target)
+            layout.addWidget(splitter)
+
+        for item in (view, view_flow):
+            if splitter.indexOf(item) < 0:
+                splitter.addWidget(item)
+
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([420, 660])
+
+        view.setMinimumWidth(360)
+        view_flow.setMinimumWidth(440)
+        return view_flow
 
     def refresh_limit_panels(self):
         for panel in self.limit_panels:

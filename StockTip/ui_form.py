@@ -68,7 +68,10 @@ class Ui_m_MainUI(object):
         self.m_tabRise2LimitRecentDays.setObjectName(u"m_tabRise2LimitRecentDays")
         self.m_tableViewRise2Limit = QTableView(self.m_tabRise2LimitRecentDays)
         self.m_tableViewRise2Limit.setObjectName(u"m_tableViewRise2Limit")
-        self.m_tableViewRise2Limit.setGeometry(QRect(0, 1, 1071, 620))
+        self.m_tableViewRise2Limit.setGeometry(QRect(1, 2, 371, 620))
+        self.m_tableViewRise2LimitRecentDaysStockFundFlow = QTableView(self.m_tabRise2LimitRecentDays)
+        self.m_tableViewRise2LimitRecentDaysStockFundFlow.setObjectName(u"m_tableViewRise2LimitRecentDaysStockFundFlow")
+        self.m_tableViewRise2LimitRecentDaysStockFundFlow.setGeometry(QRect(380, 1, 691, 621))
         self.m_tabWidgetRise2LimitRecentDays.addTab(self.m_tabRise2LimitRecentDays, "")
         self.m_tabRise2LimitRanking = QWidget()
         self.m_tabRise2LimitRanking.setObjectName(u"m_tabRise2LimitRanking")
@@ -167,10 +170,10 @@ class Ui_m_MainUI(object):
 
         self.retranslateUi(m_MainUI)
 
-        self.m_tabWidgetMain.setCurrentIndex(0)
-        self.m_tabWidgetIndividualFundFlow.setCurrentIndex(3)
+        self.m_tabWidgetMain.setCurrentIndex(1)
+        self.m_tabWidgetIndividualFundFlow.setCurrentIndex(0)
         self.m_tabWidgetRise2LimitRecentDays.setCurrentIndex(0)
-        self.m_tabWidgetDrop2Limit.setCurrentIndex(1)
+        self.m_tabWidgetDrop2Limit.setCurrentIndex(0)
         self.m_tabWidgetDeltaStrategy.setCurrentIndex(1)
         self.m_tabWidgetMarketTeperature.setCurrentIndex(1)
 
