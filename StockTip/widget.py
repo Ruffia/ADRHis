@@ -74,6 +74,7 @@ REALTIME_PRICE_TITLE = "价格"
 REALTIME_RISE_COL = "Rise"                # 实时涨幅列（由抓取程序写入，单位 %）
 REALTIME_RISE_TITLE = "涨幅(%)"
 REALTIME_CONCERN_COL = "Concern"          # 关注标记：0=不关注，1=关注（持久化到库）
+REALTIME_DATE_LABEL_NAME = "m_lblRealtimeDate"
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
 
 # Week Rise 页签（连续周/月上涨 + 近 5 日净流入）
@@ -2353,16 +2354,21 @@ class RealTimeFlowPanel(QObject):
     """
 
     def __init__(self, view: QTableView, button, db: QSqlDatabase,
-                 owner: "Widget" = None):
+                 owner: "Widget" = None, date_label=None):
         super().__init__(view)
         self.view = view
         self.button = button
         self.db = db
         self.owner = owner
+        self.date_label = date_label
         self.trade_date = ""
         self.time_cols: list[str] = []
         self.base_time = ""
         self.meta: dict | None = None
+        self.raw_row_count = 0
+        self.shown_row_count = 0
+        self.orphan_count = 0
+        self.duplicate_count = 0
         # 标记状态：与 IndividuaRealTimeFundFlow_MainForce.Concern 同步（0/1），
         # 重启程序后从库中恢复，因此同一天只需标记一次。
         self.marked_codes: set[str] = set()
@@ -2426,15 +2432,100 @@ class RealTimeFlowPanel(QObject):
 
         return "" if value is None else str(value)[:10]
 
+    # ---------- 去重 / 孤儿行 / 日期标签 ----------
+    def _allowed_codes(self):
+        """四个关注表当前包含的代码集合；全为空时返回 None（不做过滤）。"""
+        owner = self.owner
+        if owner is None:
+            return None
+
+        allowed: set[str] = set()
+        for name in ("focused_codes", "rise_focus_codes",
+                     "drop_focus_codes", "delta_focus_codes"):
+            value = getattr(owner, name, None)
+            if value:
+                allowed |= set(value)
+
+        return allowed or None
+
+    @staticmethod
+    def _non_null_count(values) -> int:
+        return sum(1 for v in values if v is not None)
+
+    def _filter_rows(self, raw_rows: list[tuple]):
+        """按归一化代码去重，并过滤掉不在任何关注表中的行。
+
+        返回 (保留的行, 孤儿行数, 重复行数)。
+        重复时保留时点数据更完整的一行。
+        """
+        allowed = self._allowed_codes()
+        kept: dict[str, tuple] = {}
+        orphans = 0
+        duplicates = 0
+
+        for item in raw_rows:
+            core = _code_core(item[0])
+            if not core:
+                orphans += 1
+                continue
+            if allowed is not None and core not in allowed:
+                orphans += 1
+                continue
+
+            prev = kept.get(core)
+            if prev is None:
+                kept[core] = item
+                continue
+
+            duplicates += 1
+            if self._non_null_count(item[6]) > self._non_null_count(prev[6]):
+                kept[core] = item
+
+        return list(kept.values()), orphans, duplicates
+
+    def _update_date_label(self, trade_date: str):
+        if self.date_label is None:
+            return
+
+        if not trade_date:
+            self.date_label.setText("交易日：-")
+            return
+
+        today = QDate.currentDate().toString(Qt.DateFormat.ISODate)
+        if trade_date == today:
+            note = "（今日）"
+        else:
+            note = f"（今日 {today} 暂无数据，当前显示上一交易日）"
+
+        stats = ""
+        if self.raw_row_count:
+            stats = f"　显示 {self.shown_row_count}/{self.raw_row_count} 行"
+            if self.orphan_count:
+                stats += f"，过滤孤儿 {self.orphan_count} 行"
+            if self.duplicate_count:
+                stats += f"，去重 {self.duplicate_count} 行"
+
+        self.date_label.setText(f"交易日：{trade_date} {note}{stats}")
+
     # ---------- 数据加载 ----------
+    def _clear_stats(self):
+        self.raw_row_count = 0
+        self.shown_row_count = 0
+        self.orphan_count = 0
+        self.duplicate_count = 0
+
     def load(self):
+        previous_row = self.view.currentIndex().row()
+
         meta = _inspect_realtime_table(self.db)
         self.meta = meta
 
         if meta is None:
             self.time_cols = []
             self.base_time = ""
+            self._clear_stats()
             self._render([], [])
+            self._update_date_label("")
             self.view.setToolTip(
                 f"读取表结构失败：{REALTIME_TABLE}（表可能不存在）")
             return
@@ -2442,7 +2533,9 @@ class RealTimeFlowPanel(QObject):
         if not meta["code"] or not meta["times"]:
             self.time_cols = []
             self.base_time = ""
+            self._clear_stats()
             self._render([], [])
+            self._update_date_label("")
             self.view.setToolTip(
                 f"{REALTIME_TABLE} 缺少代码列或时间列（T####）")
             return
@@ -2451,7 +2544,9 @@ class RealTimeFlowPanel(QObject):
         if not trade_date:
             self.time_cols = []
             self.base_time = ""
+            self._clear_stats()
             self._render([], [])
+            self._update_date_label("")
             self.view.setToolTip(f"{REALTIME_TABLE} 中没有可用数据")
             return
 
@@ -2486,7 +2581,9 @@ class RealTimeFlowPanel(QObject):
         except Exception as exc:
             self.time_cols = []
             self.base_time = ""
+            self._clear_stats()
             self._render([], [])
+            self._update_date_label("")
             self.view.setToolTip(f"查询实时资金流失败：{exc}")
             return
 
@@ -2539,6 +2636,13 @@ class RealTimeFlowPanel(QObject):
                 _concern(r),
                 values,
             ))
+
+        # 去重（同一代码的不同写法只保留一行）+ 过滤已不在任何关注表的孤儿行
+        self.raw_row_count = len(raw_rows)
+        raw_rows, orphans, duplicates = self._filter_rows(raw_rows)
+        self.orphan_count = orphans
+        self.duplicate_count = duplicates
+        self.shown_row_count = len(raw_rows)
 
         # 从库中的 Concern 恢复标记状态（同一天只需标记一次，重启仍可见）
         restored = {
@@ -2604,10 +2708,23 @@ class RealTimeFlowPanel(QObject):
         self.trade_date = trade_date
         self._render(headers, data)
 
+        # 刷新/删除后保持原来的行号位置（删除末行时自动回退到新的末行）
+        if self.model.rowCount() > 0:
+            target = previous_row if previous_row >= 0 else 0
+            self.view.selectRow(min(target, self.model.rowCount() - 1))
+
         skipped = times[:start]
         skip_note = ""
         if skipped:
             skip_note = f"（{'、'.join(skipped)} 当日无数据，已自动跳过）"
+
+        self._update_date_label(trade_date)
+
+        filter_note = ""
+        if self.orphan_count:
+            filter_note += f"；已过滤 {self.orphan_count} 行（不在任何关注表中）"
+        if self.duplicate_count:
+            filter_note += f"；已合并 {self.duplicate_count} 行重复代码"
 
         self.view.setToolTip(
             f"{REALTIME_TABLE} · 交易日 {trade_date}：{len(data)} 行；"
@@ -2615,7 +2732,8 @@ class RealTimeFlowPanel(QObject):
             f"其后 {max(len(used_times) - 1, 0)} 列为相邻时点变化量（Delta）；"
             f"某行若前面时点缺数据，该行第一个有值的列显示累计值；"
             f"“{REALTIME_PRICE_TITLE}”“{REALTIME_RISE_TITLE}”为抓取程序写入的实时价格与涨幅；"
-            f"“{REALTIME_SOURCE_TITLE}”列 = 该股票被哪些关注表收录；"
+            f"“{REALTIME_SOURCE_TITLE}”列 = 该股票被哪些关注表收录"
+            f"{filter_note}；"
             f"右键可查看资金流向或实时流向历史")
 
     def _render(self, headers: list[str], rows: list[tuple]):
@@ -2684,6 +2802,35 @@ class RealTimeFlowPanel(QObject):
         core = _code_core(code)
         return bool(core) and core in self.marked_codes
 
+    def _db_concern(self, code: str) -> int:
+        """读取该股票在当前交易日的 Concern 真值（0/1）。"""
+        core = _code_core(code)
+        if not core or not self.trade_date or not self.has_concern:
+            return 0
+
+        try:
+            rows = _query_bound(
+                self.db,
+                'SELECT "Concern" FROM "%s" WHERE "TradeDate" = ? AND %s = ?'
+                % (REALTIME_TABLE, CODE_NORM.format(col='"StockCode"')),
+                [self.trade_date, core])
+        except Exception:
+            return 0
+
+        value = rows[0][0] if rows and rows[0] else None
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return 0
+
+    def _is_marked_row(self, code: str) -> bool:
+        core = _code_core(code)
+        if not core:
+            return False
+        return (core in self.marked_codes
+                or core in self.important_codes
+                or self._db_concern(core) == 1)
+
     def _set_concern(self, codes: list[str], value: int) -> int:
         """把若干股票在当前交易日的 Concern 设为 value。
 
@@ -2728,13 +2875,21 @@ class RealTimeFlowPanel(QObject):
 
         return total
 
-    def toggle_mark(self, code: str, source_text: str = "") -> bool:
-        """切换标记状态：写 Concern，同时把该股票在各关注表中的 FocusType 置 1/0。"""
+    def toggle_mark(self, code: str, source_text: str = "",
+                    mark: bool | None = None) -> bool:
+        """切换标记状态：写 Concern，同时把该股票在各关注表中的 FocusType 置 1/0。
+
+        mark 为 None 时按当前状态取反；为 True/False 时强制标记/取消标记。
+        已因 FocusType = 1 显示重点关注颜色时，同样视为“已标记”。
+        """
         core = _code_core(code)
         if not core:
             return False
 
-        marked = core not in self.marked_codes
+        if mark is None:
+            marked = not self._is_marked_row(core)
+        else:
+            marked = bool(mark)
 
         if self.has_concern:
             affected = self._set_concern([core], 1 if marked else 0)
@@ -2743,13 +2898,18 @@ class RealTimeFlowPanel(QObject):
                     self.view, "标记失败",
                     f"无法更新 {REALTIME_TABLE} 的 Concern 字段，"
                     "本次标记状态未改变。")
-                return core in self.marked_codes
+                return self._is_marked_row(core)
 
-        # 同步关注表里的 FocusType（重点关注 1 / 一般关注 0）
-        if self.owner is not None and source_text:
+        if self.owner is not None:
             try:
-                self.owner.set_focus_type_in_sources(
-                    core, source_text, 1 if marked else 0)
+                if marked:
+                    # 标记：把来源表中的 FocusType 置 1（重点关注）
+                    if source_text:
+                        self.owner.set_focus_type_in_sources(
+                            core, source_text, 1)
+                else:
+                    # 取消标记：四个关注表中该股票的 FocusType 全部置 0
+                    self.owner.clear_focus_type_for_code(core)
             except Exception:
                 pass
 
@@ -2798,10 +2958,14 @@ class RealTimeFlowPanel(QObject):
         act_history.setData("history")
         act_history.setEnabled(owner is not None)
 
-        is_marked = self.is_marked(code)
+        is_marked = self._is_marked_row(code)
+
         act_mark = menu.addAction("取消标记" if is_marked else "标记")
         act_mark.setData("toggle_mark")
-        act_mark.setToolTip("标记会写入 Concern 字段，程序重启后仍然保留")
+        act_mark.setToolTip(
+            "取消标记：把该股票在各关注表中的 FocusType 置 0"
+            if is_marked else
+            "标记：写入 Concern 字段，并把来源表中的 FocusType 置 1")
 
         menu.addSeparator()
 
@@ -3925,6 +4089,7 @@ class SimpleFocusPanel(QObject):
                 rows = []
 
         current_code = self._current_code()
+        previous_row = self.view_focus.currentIndex().row()
 
         self.model_focus.removeRows(0, self.model_focus.rowCount())
         for seq, r in enumerate(rows, start=1):
@@ -3952,13 +4117,22 @@ class SimpleFocusPanel(QObject):
             self._render_flow([])
             return
 
-        target = 0
+        # 优先保持原来选中的股票；该股票已被删除时，保持原来的行号位置
+        target = None
         if current_code:
             for r in range(self.model_focus.rowCount()):
                 if (_code_core(self.model_focus.index(r, self.COL_CODE).data())
                         == _code_core(current_code)):
-                    target = r
-                    break
+                    if (target is None
+                            or abs(r - previous_row) < abs(target - previous_row)):
+                        target = r
+
+        if target is None:
+            if previous_row is not None and previous_row >= 0:
+                target = min(previous_row, self.model_focus.rowCount() - 1)
+            else:
+                target = 0
+
         self.view_focus.selectRow(target)
 
     def _current_code(self) -> str:
@@ -4010,7 +4184,8 @@ class SimpleFocusPanel(QObject):
         if not index.isValid():
             return
 
-        self.view_focus.selectRow(index.row())
+        view_focus = self.view_focus
+        view_focus.selectRow(index.row())
         model = self.model_focus
         row = index.row()
         rowid = model.index(row, self.COL_ROWID).data()
@@ -4019,11 +4194,20 @@ class SimpleFocusPanel(QObject):
         if not code:
             return
 
+        try:
+            ftype = int(float(model.index(row, self.COL_TYPE).data() or 0))
+        except (TypeError, ValueError):
+            ftype = 0
+
         menu = QMenu(self.view_focus)
 
         act_history = menu.addAction("查看实时历史流向")
         act_history.setData("realtime_history")
         act_history.setEnabled(self.owner is not None)
+
+        act_type = menu.addAction("普通关注" if ftype == 1 else "重点关注")
+        act_type.setData("toggle_type")
+        act_type.setEnabled(self.owner is not None)
 
         menu.addSeparator()
 
@@ -4040,6 +4224,10 @@ class SimpleFocusPanel(QObject):
         action = chosen.data()
         if action == "realtime_history" and self.owner is not None:
             self.owner.show_realtime_history(str(code), str(name))
+        elif action == "toggle_type" and self.owner is not None and rowid is not None:
+            if self.owner.set_focus_type_in_table(
+                    self.TABLE, int(rowid), 0 if ftype == 1 else 1):
+                self.refresh()
         elif action == "remove" and self.owner is not None and self.REMOVE_METHOD:
             getattr(self.owner, self.REMOVE_METHOD)(rowid, str(code), str(name))
         elif action == "copy":
@@ -4659,6 +4847,13 @@ class FocusStockPanel(QObject):
         return super().eventFilter(obj, event)
 
     def refresh(self):
+        previous_row = self.view_focus.currentIndex().row()
+        previous_code = ""
+        index = self.view_focus.currentIndex()
+        if index.isValid() and self._col_code >= 0:
+            value = self.model_focus.index(index.row(), self._col_code).data()
+            previous_code = "" if value is None else str(value)
+
         self.model_focus.setQuery(self.FOCUS_SQL, self.db)
         err = self.model_focus.lastError()
         if err.isValid():
@@ -4691,10 +4886,27 @@ class FocusStockPanel(QObject):
 
         self._refit()
 
-        if self.model_focus.rowCount() > 0:
-            self.view_focus.selectRow(0)
-        else:
+        if self.model_focus.rowCount() == 0:
             self._render_flow([])
+            return
+
+        # 优先保持原来选中的股票；该股票已被删除时，保持原来的行号位置
+        target = None
+        if previous_code and self._col_code >= 0:
+            for row in range(self.model_focus.rowCount()):
+                value = self.model_focus.index(row, self._col_code).data()
+                if value is not None and _code_core(value) == _code_core(previous_code):
+                    if (target is None
+                            or abs(row - previous_row) < abs(target - previous_row)):
+                        target = row
+
+        if target is None:
+            if previous_row is not None and previous_row >= 0:
+                target = min(previous_row, self.model_focus.rowCount() - 1)
+            else:
+                target = 0
+
+        self.view_focus.selectRow(target)
 
     def reload_flow(self):
         """外部数据变化后刷新右侧资金流。"""
@@ -5499,6 +5711,15 @@ class Widget(QWidget):
             button = QPushButton("Refresh", page)
             button.setObjectName(REALTIME_BTN_NAME)
 
+        date_label = page.findChild(QLabel, REALTIME_DATE_LABEL_NAME)
+        if date_label is None:
+            date_label = QLabel("交易日：-", page)
+            date_label.setObjectName(REALTIME_DATE_LABEL_NAME)
+        date_label.setStyleSheet(
+            "color:#333; font-weight:bold; padding:2px 6px;")
+        date_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+
         layout = page.layout()
         if layout is None:
             layout = QVBoxLayout(page)
@@ -5511,10 +5732,14 @@ class Widget(QWidget):
             row.addStretch(1)
             layout.insertLayout(0, row)
 
+        if layout.indexOf(date_label) < 0:
+            layout.insertWidget(1, date_label)
+
         if layout.indexOf(view) < 0:
             layout.addWidget(view, 1)
 
-        self.realtime_panel = RealTimeFlowPanel(view, button, self.db, self)
+        self.realtime_panel = RealTimeFlowPanel(
+            view, button, self.db, self, date_label)
 
     def refresh_realtime_panel(self):
         if self.realtime_panel is not None:
@@ -6622,6 +6847,86 @@ class Widget(QWidget):
             self.refresh_delta_focus_panel()
             self._reload_important_codes()
         return done
+
+    def set_focus_type_in_table(self, table: str, rowid: int,
+                                focus_type: int) -> bool:
+        """把指定关注表某一行的 FocusType 置 0/1（0=普通关注，1=重点关注）。"""
+        allowed = {name for name, _reload, _refresh in self.FOCUS_TABLE_SPECS}
+        if table not in allowed or rowid is None:
+            return False
+
+        db = self._ensure_write_db()
+        if db is None:
+            return False
+
+        query = QSqlQuery(db)
+        query.prepare('UPDATE "%s" SET "FocusType" = ? WHERE rowid = ?' % table)
+        query.addBindValue(int(focus_type))
+        query.addBindValue(int(rowid))
+
+        if not query.exec():
+            err = query.lastError().text()
+            query.finish()
+            QMessageBox.critical(self, "修改关注类型失败", err)
+            return False
+
+        affected = query.numRowsAffected()
+        query.finish()
+
+        self._reload_important_codes()
+        if affected <= 0:
+            QMessageBox.warning(self, "修改关注类型失败", "没有找到对应的记录。")
+            return False
+        return True
+
+    def clear_focus_type_for_code(self, code: str) -> int:
+        """把四个关注表中该股票所有行的 FocusType 置 0（取消重点关注）。
+
+        返回受影响行数；-1 表示写库失败。
+        """
+        core = _code_core(code)
+        if not core:
+            return 0
+
+        db = self._ensure_write_db()
+        if db is None:
+            return -1
+
+        sql = 'UPDATE "%s" SET "FocusType" = 0 WHERE %s = ?'
+        code_expr = CODE_NORM.format(col='"StockCode"')
+
+        total = 0
+        touched = []
+        for table, _reload, _refresh in self.FOCUS_TABLE_SPECS:
+            query = QSqlQuery(db)
+            query.prepare(sql % (table, code_expr))
+            query.addBindValue(core)
+            ok = query.exec()
+            affected = query.numRowsAffected() if ok else 0
+            err = query.lastError().text()
+            query.finish()
+
+            if ok:
+                count = max(int(affected or 0), 0)
+                total += count
+                if count:
+                    touched.append(table)
+            else:
+                print(f"[StockTip] 取消重点关注失败（{table}）：{err}")
+
+        if touched:
+            refresh_map = {name: refresh for name, _reload, refresh
+                           in self.FOCUS_TABLE_SPECS}
+            for table in touched:
+                refresh_fn = getattr(self, refresh_map.get(table, ""), None)
+                if callable(refresh_fn):
+                    try:
+                        refresh_fn()
+                    except Exception:
+                        pass
+
+        self._reload_important_codes()
+        return total
 
     def set_focus_type(self, rowid: int, focus_type: int) -> bool:
         db = self._ensure_write_db()
