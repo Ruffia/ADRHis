@@ -2041,15 +2041,52 @@ class FundFlowQueryModel(QSqlQueryModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.error_text = ""
+        self._base_sql = ""
+        self._db = None
+        self._sort_col = -1
+        self._sort_order = Qt.SortOrder.AscendingOrder
 
     def refresh(self, sql: str, db: QSqlDatabase) -> bool:
-        self.setQuery(sql, db)
+        self._base_sql = sql
+        self._db = db
+        return self._apply_sort()
+
+    def _apply_sort(self) -> bool:
+        """按当前排序状态重新执行查询（默认保持 SQL 自带顺序）。"""
+        if self._db is None or not self._base_sql:
+            return False
+
+        sql = self._base_sql
+        if self._sort_col >= 0:
+            base = sql.strip()
+            if base.endswith(";"):
+                base = base[:-1]
+
+            # 去掉原有末尾 ORDER BY（窗口函数里的 ORDER BY 在括号内，rfind 取最后一个即可）
+            pos = base.upper().rfind("ORDER BY")
+            if pos > 0:
+                base = base[:pos].rstrip()
+
+            order = ("DESC" if self._sort_order == Qt.SortOrder.DescendingOrder
+                     else "ASC")
+            sql = "%s\nORDER BY %d %s, 1 ASC" % (
+                base, self._sort_col + 1, order)
+
+        self.setQuery(sql, self._db)
         err = self.lastError()
         if err.isValid():
             self.error_text = err.text()
             return False
         self.error_text = ""
         return True
+
+    def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder):
+        if column < 0:
+            return
+        self._sort_col = int(column)
+        self._sort_order = order
+        if self._base_sql and self._db is not None:
+            self._apply_sort()
 
     def fetch_all(self):
         guard = 0
@@ -5089,12 +5126,43 @@ class FundFlowTable(QObject):
 
         view.setModel(self.model)
         apply_table_style(view, focused_codes=focused_codes)
+
+        header = view.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        header.sectionClicked.connect(self._on_header_clicked)
+
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         view.customContextMenuRequested.connect(self._show_context_menu)
         view.doubleClicked.connect(self._open_detail)
         view.installEventFilter(self)
 
         self.load()
+
+    def _on_header_clicked(self, column: int):
+        """点击列名：升序 → 再点降序，SQL 层排序（可排 背离日 / 主力净流入 等任意列）。"""
+        if column < 0:
+            return
+
+        header = self.view.horizontalHeader()
+        current = header.sortIndicatorSection()
+        order = header.sortIndicatorOrder()
+
+        if column == current and current >= 0:
+            order = (Qt.SortOrder.DescendingOrder
+                     if order == Qt.SortOrder.AscendingOrder
+                     else Qt.SortOrder.AscendingOrder)
+        else:
+            order = Qt.SortOrder.AscendingOrder
+
+        header.setSortIndicator(column, order)
+        self.model.sort(column, order)
+        self.model.fetch_all()
+
+        self._col_code = self._find_column(CODE_COL_TITLE)
+        self._col_name = self._find_column(NAME_COL_TITLE)
+        QTimer.singleShot(0, self.fit_columns)
 
     def load(self) -> bool:
         ok = False
