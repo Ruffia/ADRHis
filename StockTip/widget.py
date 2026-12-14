@@ -61,7 +61,10 @@ FOCUS_TAB_TITLE = "Focus Stock"
 # RealTime 页签
 REALTIME_TAB_TITLE = "RealTime"
 REALTIME_TAB_OBJECT = "m_tabRealTime"
-REALTIME_VIEW_NAME = "m_tableViewIndividualRealTimeFundFlow"
+REALTIME_VIEW_NAME = "m_tableViewIndividualRealTimeFundFlow"   # 旧控件名，兼容用
+REALTIME_FOCUS_VIEW_NAME = "m_tableViewRealTimeFundFlow_FocusStock"
+REALTIME_VIP_VIEW_NAME = "m_tableViewRealTimeFundFlow_VIP"
+VIP_TABLE = "VIP"
 REALTIME_BTN_NAME = "m_btnRefresh"
 REALTIME_TABLE = "IndividuaRealTimeFundFlow_MainForce"
 REALTIME_CODE_TITLE = "股票代码"
@@ -2391,13 +2394,14 @@ class RealTimeFlowPanel(QObject):
     """
 
     def __init__(self, view: QTableView, button, db: QSqlDatabase,
-                 owner: "Widget" = None, date_label=None):
+                 owner: "Widget" = None, date_label=None, mode: str = "focus"):
         super().__init__(view)
         self.view = view
         self.button = button
         self.db = db
         self.owner = owner
         self.date_label = date_label
+        self.mode = mode
         self.trade_date = ""
         self.time_cols: list[str] = []
         self.base_time = ""
@@ -2410,6 +2414,13 @@ class RealTimeFlowPanel(QObject):
         # 重启程序后从库中恢复，因此同一天只需标记一次。
         self.marked_codes: set[str] = set()
         self.has_concern = False
+
+        # VIP 股票集合（由 Widget 维护，就地更新）
+        self.vip_codes: set[str] = (
+            owner.vip_codes
+            if owner is not None and hasattr(owner, "vip_codes")
+            else set()
+        )
 
         # 重点关注集合（四个关注表中 FocusType = 1 的股票，由 Widget 维护）
         self.important_codes: set[str] = (
@@ -2471,7 +2482,14 @@ class RealTimeFlowPanel(QObject):
 
     # ---------- 去重 / 孤儿行 / 日期标签 ----------
     def _allowed_codes(self):
-        """四个关注表当前包含的代码集合；全为空时返回 None（不做过滤）。"""
+        """返回允许显示的代码集合。
+
+        - focus 模式：四个关注表当前包含的代码并集；全为空时返回 None（不做过滤）。
+        - vip 模式：VIP 表中的代码集合（可能为空集合，表示全部过滤掉）。
+        """
+        if self.mode == "vip":
+            return set(self.vip_codes)
+
         owner = self.owner
         if owner is None:
             return None
@@ -2995,29 +3013,43 @@ class RealTimeFlowPanel(QObject):
         act_history.setData("history")
         act_history.setEnabled(owner is not None)
 
-        is_marked = self._is_marked_row(code)
+        is_vip_mode = self.mode == "vip"
 
-        act_mark = menu.addAction("取消标记" if is_marked else "标记")
-        act_mark.setData("toggle_mark")
-        act_mark.setToolTip(
-            "取消标记：把该股票在各关注表中的 FocusType 置 0"
-            if is_marked else
-            "标记：写入 Concern 字段，并把来源表中的 FocusType 置 1")
+        if not is_vip_mode:
+            is_marked = self._is_marked_row(code)
 
-        menu.addSeparator()
+            act_mark = menu.addAction("取消标记" if is_marked else "标记")
+            act_mark.setData("toggle_mark")
+            act_mark.setToolTip(
+                "取消标记：把该股票在各关注表中的 FocusType 置 0"
+                if is_marked else
+                "标记：写入 Concern 字段，并把来源表中的 FocusType 置 1")
 
-        act_source = menu.addAction("按关注表重算来源（Source）")
-        act_source.setData("source")
-        act_source.setEnabled(owner is not None)
+        in_vip = _code_core(code) in self.vip_codes
+        if is_vip_mode:
+            act_vip = menu.addAction("Remove from VIP")
+            act_vip.setData("remove_vip")
+            act_vip.setEnabled(owner is not None and in_vip)
+        else:
+            act_vip = menu.addAction("已在 VIP 中" if in_vip else "Add to VIP")
+            act_vip.setData("add_vip")
+            act_vip.setEnabled(owner is not None and not in_vip)
 
-        menu.addSeparator()
+        if not is_vip_mode:
+            menu.addSeparator()
 
-        source_text = self._row_source(index.row())
-        act_remove = menu.addAction("删除（从来源关注表中移除）")
-        act_remove.setData("remove_source")
-        act_remove.setEnabled(owner is not None and bool(source_text))
-        if not source_text:
-            act_remove.setToolTip("该行“来源”为空，没有可删除的关注表记录")
+            act_source = menu.addAction("按关注表重算来源（Source）")
+            act_source.setData("source")
+            act_source.setEnabled(owner is not None)
+
+            menu.addSeparator()
+
+            source_text = self._row_source(index.row())
+            act_remove = menu.addAction("删除（从来源关注表中移除）")
+            act_remove.setData("remove_source")
+            act_remove.setEnabled(owner is not None and bool(source_text))
+            if not source_text:
+                act_remove.setToolTip("该行“来源”为空，没有可删除的关注表记录")
 
         menu.addSeparator()
 
@@ -3035,6 +3067,10 @@ class RealTimeFlowPanel(QObject):
             owner.show_realtime_history(code, name)
         elif action == "toggle_mark":
             self.toggle_mark(code, self._row_source(index.row()))
+        elif action == "add_vip" and owner is not None:
+            owner.add_to_vip(code, name)
+        elif action == "remove_vip" and owner is not None:
+            owner.remove_from_vip(code, name)
         elif action == "source" and owner is not None:
             owner.rebuild_realtime_sources(self.trade_date)
         elif action == "remove_source" and owner is not None:
@@ -5470,6 +5506,7 @@ class Widget(QWidget):
         self.delta_focus_panel: DeltaFocusPanel | None = None
         self.focus_panel: FocusStockPanel | None = None
         self.realtime_panel: RealTimeFlowPanel | None = None
+        self.realtime_vip_panel: RealTimeFlowPanel | None = None
         self.week_rise_panel: WeekRisePanel | None = None
         self._detail_dialogs = []
         self.chart_ratio: QChartView | None = None
@@ -5480,6 +5517,7 @@ class Widget(QWidget):
         self.drop_focus_codes: set[str] = set()
         self.delta_focus_codes: set[str] = set()
         self.important_codes: set[str] = set()   # 四个关注表中 FocusType = 1 的股票
+        self.vip_codes: set[str] = set()         # VIP 表中的股票
         self._flow_cache: dict[str, tuple] = {}
 
         self._init_db()
@@ -5491,6 +5529,7 @@ class Widget(QWidget):
             self._reload_drop_focus_codes()
             self._reload_delta_focus_codes()
             self._reload_important_codes()
+            self._reload_vip_codes()
 
             self._setup_individual_fund_flow()
             self.tables = [
@@ -5646,6 +5685,25 @@ class Widget(QWidget):
         self.important_codes.update(codes)
         self._repaint_tables()
 
+    def _reload_vip_codes(self):
+        """重新加载 VIP 表中的股票代码集合。"""
+        codes: set[str] = set()
+
+        if self.db and self.db.isOpen():
+            try:
+                rows = _query_rows(
+                    self.db, 'SELECT DISTINCT "StockCode" FROM "%s"' % VIP_TABLE)
+            except Exception:
+                rows = []
+
+            for r in rows:
+                if r and r[0] is not None:
+                    codes.add(_code_core(r[0]))
+
+        self.vip_codes.clear()
+        self.vip_codes.update(codes)
+        self._repaint_tables()
+
     def _repaint_tables(self):
         for table in self.tables:
             table.view.viewport().update()
@@ -5657,6 +5715,8 @@ class Widget(QWidget):
             self.delta_panel.view_delta.viewport().update()
         if self.realtime_panel is not None:
             self.realtime_panel.view.viewport().update()
+        if self.realtime_vip_panel is not None:
+            self.realtime_vip_panel.view.viewport().update()
         if self.week_rise_panel is not None:
             self.week_rise_panel.view.viewport().update()
 
@@ -5687,6 +5747,9 @@ class Widget(QWidget):
 
         if self.realtime_panel is not None:
             self.finders.append(TableFinder(self.realtime_panel.view, self))
+
+        if self.realtime_vip_panel is not None:
+            self.finders.append(TableFinder(self.realtime_vip_panel.view, self))
 
         if self.week_rise_panel is not None:
             self.finders.append(TableFinder(self.week_rise_panel.view, self))
@@ -5769,10 +5832,20 @@ class Widget(QWidget):
             page.setObjectName(REALTIME_TAB_OBJECT)
             main.addTab(page, REALTIME_TAB_TITLE)
 
-        view = page.findChild(QTableView, REALTIME_VIEW_NAME)
+        # FocusStock 实时表：优先用新控件名，兼容旧控件名
+        view = page.findChild(QTableView, REALTIME_FOCUS_VIEW_NAME)
+        if view is None:
+            view = page.findChild(QTableView, REALTIME_VIEW_NAME)
+            if view is not None:
+                view.setObjectName(REALTIME_FOCUS_VIEW_NAME)
         if view is None:
             view = QTableView(page)
-            view.setObjectName(REALTIME_VIEW_NAME)
+            view.setObjectName(REALTIME_FOCUS_VIEW_NAME)
+
+        view_vip = page.findChild(QTableView, REALTIME_VIP_VIEW_NAME)
+        if view_vip is None:
+            view_vip = QTableView(page)
+            view_vip.setObjectName(REALTIME_VIP_VIEW_NAME)
 
         button = page.findChild(QPushButton, REALTIME_BTN_NAME)
         if button is None:
@@ -5803,15 +5876,48 @@ class Widget(QWidget):
         if layout.indexOf(date_label) < 0:
             layout.insertWidget(1, date_label)
 
-        if layout.indexOf(view) < 0:
-            layout.addWidget(view, 1)
+        # 子页签：FocusStock / VIP
+        inner = page.findChild(QTabWidget)
+        if inner is None:
+            inner = QTabWidget(page)
+            inner.setObjectName(REALTIME_TAB_OBJECT + "Inner")
+
+        if inner.count() < 2:
+            while inner.count() < 2:
+                sub = QWidget()
+                sub.setObjectName(
+                    "m_tabRealTimeFocusStock" if inner.count() == 0
+                    else "m_tabRealTimeVIP")
+                inner.addTab(sub, "FocusStock" if inner.count() == 0 else "VIP")
+            inner.setCurrentIndex(0)
+
+        if layout.indexOf(inner) < 0:
+            layout.addWidget(inner, 1)
+
+        for sub, widget in ((inner.widget(0), view), (inner.widget(1), view_vip)):
+            sub_layout = sub.layout()
+            if sub_layout is None:
+                sub_layout = QVBoxLayout(sub)
+                sub_layout.setContentsMargins(2, 2, 2, 2)
+            if sub_layout.indexOf(widget) < 0:
+                sub_layout.addWidget(widget)
 
         self.realtime_panel = RealTimeFlowPanel(
-            view, button, self.db, self, date_label)
+            view, button, self.db, self, date_label, mode="focus")
+        self.realtime_vip_panel = RealTimeFlowPanel(
+            view_vip, None, self.db, self, None, mode="vip")
+
+        # Refresh 按钮同时刷新 VIP 表
+        button.clicked.connect(self._refresh_realtime_vip_only)
+
+    def _refresh_realtime_vip_only(self):
+        if self.realtime_vip_panel is not None:
+            self.realtime_vip_panel.load()
 
     def refresh_realtime_panel(self):
         if self.realtime_panel is not None:
             self.realtime_panel.load()
+        self._refresh_realtime_vip_only()
 
     # ------------------------- Week Rise 页签 -------------------------
     def _setup_week_rise_tab(self):
@@ -6586,12 +6692,78 @@ class Widget(QWidget):
         # 刷新实时数据显示页面
         if self.realtime_panel is not None:
             self.realtime_panel.load()
+        if self.realtime_vip_panel is not None:
+            self.realtime_vip_panel.load()
 
         QMessageBox.information(
             self, "重算来源",
             f"{date}：已更新 {updated} 行；"
             f"已删除 {deleted} 行（不在任何关注表中）。")
         return updated
+
+    # ------------------------- VIP（从 FocusStock 精选） -------------------------
+    def add_to_vip(self, code: str, name: str) -> bool:
+        """把股票加入 VIP 表（FocusDate = 当前实时交易日或今天），并刷新 VIP 页面。"""
+        core = _code_core(code)
+        if not core:
+            return False
+
+        db = self._ensure_write_db()
+        if db is None:
+            return False
+
+        trade_date = (self.realtime_panel.trade_date
+                      if self.realtime_panel is not None else "")
+        focus_date = str(trade_date or self._today_iso())[:10]
+
+        query = QSqlQuery(db)
+        query.prepare(
+            'INSERT OR REPLACE INTO "%s" ("FocusDate", "StockCode", "StockName") '
+            'VALUES (?, ?, ?)' % VIP_TABLE)
+        query.addBindValue(focus_date)
+        query.addBindValue(core)
+        query.addBindValue(str(name or ""))
+
+        if not query.exec():
+            err = query.lastError().text()
+            query.finish()
+            QMessageBox.critical(self, "加入 VIP 失败", err)
+            return False
+        query.finish()
+
+        self._reload_vip_codes()
+        if self.realtime_vip_panel is not None:
+            self.realtime_vip_panel.load()
+        return True
+
+    def remove_from_vip(self, code: str, name: str = "") -> int:
+        """把股票从 VIP 表删除（所有 FocusDate 的记录），并刷新 VIP 页面。"""
+        core = _code_core(code)
+        if not core:
+            return 0
+
+        db = self._ensure_write_db()
+        if db is None:
+            return 0
+
+        query = QSqlQuery(db)
+        query.prepare('DELETE FROM "%s" WHERE %s = ?'
+                      % (VIP_TABLE, CODE_NORM.format(col='"StockCode"')))
+        query.addBindValue(core)
+
+        if not query.exec():
+            err = query.lastError().text()
+            query.finish()
+            QMessageBox.critical(self, "从 VIP 移除失败", err)
+            return 0
+
+        affected = max(int(query.numRowsAffected() or 0), 0)
+        query.finish()
+
+        self._reload_vip_codes()
+        if self.realtime_vip_panel is not None:
+            self.realtime_vip_panel.load()
+        return affected
 
     # ------------------------- 按来源删除关注记录 -------------------------
     # 表名 -> (重载关注代码集合的方法, 刷新对应面板的方法)
@@ -6708,6 +6880,8 @@ class Widget(QWidget):
 
         if self.realtime_panel is not None:
             self.realtime_panel.load()
+        if self.realtime_vip_panel is not None:
+            self.realtime_vip_panel.load()
 
         QMessageBox.information(
             self, "删除完成",
@@ -7119,6 +7293,7 @@ class Widget(QWidget):
         self._reload_drop_focus_codes()
         self._reload_delta_focus_codes()
         self._reload_important_codes()
+        self._reload_vip_codes()
         for table in self.tables:
             table.load()
         self.refresh_charts()
