@@ -78,6 +78,9 @@ REALTIME_RISE_COL = "Rise"                # 实时涨幅列（由抓取程序写
 REALTIME_RISE_TITLE = "涨幅(%)"
 REALTIME_CONCERN_COL = "Concern"          # 关注标记：0=不关注，1=关注（持久化到库）
 REALTIME_DATE_LABEL_NAME = "m_lblRealtimeDate"
+FOCUS_DATE_TITLE = "关注日期"               # 实时 Focus 页新增的 FocusDate 列
+FOCUS_DATE_TABLES = ("FocusStock", "Rise2LimitFocusStock",
+                     "Drop2LimitFocusStock", "DeltaFocusStock")
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
 
 # Week Rise 页签（连续周/月上涨 + 近 5 日净流入）
@@ -1774,7 +1777,8 @@ class RealTimeFlowDelegate(ThresholdColorDelegate):
     """
 
     SKIP_TITLES = (ROW_NO_TITLE, REALTIME_CODE_TITLE,
-                   REALTIME_NAME_TITLE, REALTIME_SOURCE_TITLE,
+                   REALTIME_NAME_TITLE, FOCUS_DATE_TITLE,
+                   REALTIME_SOURCE_TITLE,
                    REALTIME_PRICE_TITLE, REALTIME_RISE_TITLE)
 
     MARK_BG = QColor("#FFF59D")     # 浅黄
@@ -2503,6 +2507,55 @@ class RealTimeFlowPanel(QObject):
 
         return allowed or None
 
+    def _load_focus_dates(self) -> dict[str, str]:
+        """每个股票在四个关注表中的 FocusDate，多表时取离今天最近（最大）的日期。"""
+        dates: dict[str, str] = {}
+
+        for table in FOCUS_DATE_TABLES:
+            try:
+                rows = _query_rows(
+                    self.db, 'SELECT "StockCode", "FocusDate" FROM "%s"' % table)
+            except Exception:
+                continue
+
+            for r in rows:
+                if not r or len(r) < 2 or r[0] is None or r[1] is None:
+                    continue
+                core = _code_core(r[0])
+                if not core:
+                    continue
+                value = str(r[1])[:10]
+                if not value:
+                    continue
+                if core not in dates or value > dates[core]:
+                    dates[core] = value
+
+        return dates
+
+    def _load_vip_dates(self) -> dict[str, str]:
+        """VIP 表中每个股票的 FocusDate，多行时取离今天最近（最大）的日期。"""
+        dates: dict[str, str] = {}
+        try:
+            rows = _query_rows(
+                self.db,
+                'SELECT "StockCode", "FocusDate" FROM "%s"' % VIP_TABLE)
+        except Exception:
+            return dates
+
+        for r in rows:
+            if not r or len(r) < 2 or r[0] is None or r[1] is None:
+                continue
+            core = _code_core(r[0])
+            if not core:
+                continue
+            value = str(r[1])[:10]
+            if not value:
+                continue
+            if core not in dates or value > dates[core]:
+                dates[core] = value
+
+        return dates
+
     @staticmethod
     def _non_null_count(values) -> int:
         return sum(1 for v in values if v is not None)
@@ -2699,6 +2752,17 @@ class RealTimeFlowPanel(QObject):
         self.duplicate_count = duplicates
         self.shown_row_count = len(raw_rows)
 
+        # Focus / VIP 页：取各股票最近的 FocusDate，并按其降序排列（日期相同的保持原顺序）
+        show_date = True
+        focus_dates: dict[str, str] = {}
+        if self.mode == "vip":
+            focus_dates = self._load_vip_dates()
+        else:
+            focus_dates = self._load_focus_dates()
+        raw_rows.sort(
+            key=lambda item: focus_dates.get(_code_core(item[0]), ""),
+            reverse=True)
+
         # 从库中的 Concern 恢复标记状态（同一天只需标记一次，重启仍可见）
         restored = {
             _code_core(row[0])
@@ -2719,6 +2783,8 @@ class RealTimeFlowPanel(QObject):
         headers = [ROW_NO_TITLE, REALTIME_CODE_TITLE]
         if has_name:
             headers.append(REALTIME_NAME_TITLE)
+        if show_date:
+            headers.append(FOCUS_DATE_TITLE)
         if has_source:
             headers.append(REALTIME_SOURCE_TITLE)
         if has_price:
@@ -2735,6 +2801,8 @@ class RealTimeFlowPanel(QObject):
             cells = [seq, code]
             if has_name:
                 cells.append(name)
+            if show_date:
+                cells.append(focus_dates.get(_code_core(code), ""))
             if has_source:
                 cells.append(source)
             if has_price:
@@ -2781,6 +2849,15 @@ class RealTimeFlowPanel(QObject):
         if self.duplicate_count:
             filter_note += f"；已合并 {self.duplicate_count} 行重复代码"
 
+        if self.mode == "vip":
+            date_note = (
+                f"；{FOCUS_DATE_TITLE}取该股票在 {VIP_TABLE} 表中最近的日期，"
+                f"并按此日期降序排列")
+        else:
+            date_note = (
+                f"；{FOCUS_DATE_TITLE}取该股票在 FocusStock / Rise2LimitFocusStock / "
+                f"Drop2LimitFocusStock / DeltaFocusStock 中最近的日期，并按此日期降序排列")
+
         self.view.setToolTip(
             f"{REALTIME_TABLE} · 交易日 {trade_date}：{len(data)} 行；"
             f"起点 {self.base_time} 显示累计值{skip_note}，"
@@ -2788,6 +2865,7 @@ class RealTimeFlowPanel(QObject):
             f"某行若前面时点缺数据，该行第一个有值的列显示累计值；"
             f"“{REALTIME_PRICE_TITLE}”“{REALTIME_RISE_TITLE}”为抓取程序写入的实时价格与涨幅；"
             f"“{REALTIME_SOURCE_TITLE}”列 = 该股票被哪些关注表收录"
+            f"{date_note}"
             f"{filter_note}；"
             f"右键可查看资金流向或实时流向历史")
 
@@ -6740,6 +6818,16 @@ class Widget(QWidget):
         """把股票从 VIP 表删除（所有 FocusDate 的记录），并刷新 VIP 页面。"""
         core = _code_core(code)
         if not core:
+            return 0
+
+        answer = QMessageBox.question(
+            self, "从 VIP 移除",
+            f"确定把 {code} {name} 从 VIP 表中移除吗？\n\n"
+            f"将删除该股票在 VIP 表中的全部记录。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
             return 0
 
         db = self._ensure_write_db()
