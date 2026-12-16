@@ -90,6 +90,9 @@ WEEK_RISE_TAB_TITLE = "Week Rise"
 WEEK_RISE_TAB_OBJECT = "m_tabWeekRiseStock"
 WEEK_RISE_VIEW_NAME = "m_tableViewWeekRiseStock"
 WEEK_RISE_FLOW_VIEW_NAME = "m_tableViewWeekRiseStockFundFlow"
+WEEK_RISE_FOCUS_TABLE = "WeekRiseFocusStock"
+WEEK_RISE_FOCUS_VIEW_NAME = "m_tableViewWeekRiseFocusStock"
+WEEK_RISE_FOCUS_FLOW_VIEW_NAME = "m_tableViewWeekRiseFocusStockFundFlow"
 WEEK_RISE_KEY = "WeekRise"                # Settings.WeekRise：连续上涨周数
 WEEK_RISE_DEFAULT = 2
 MONTH_RISE_KEY = "MonthRise"              # Settings.MonthRise：连续上涨月数
@@ -348,6 +351,13 @@ VALUES (?, ?, ?);
 """
 
 DELETE_DROP_FOCUS_SQL = """DELETE FROM "Drop2LimitFocusStock" WHERE rowid = ?;"""
+
+INSERT_WEEK_RISE_FOCUS_SQL = """
+INSERT OR IGNORE INTO "WeekRiseFocusStock" ("FocusDate", "StockCode", "StockName")
+VALUES (?, ?, ?);
+"""
+
+DELETE_WEEK_RISE_FOCUS_SQL = """DELETE FROM "WeekRiseFocusStock" WHERE rowid = ?;"""
 
 INSERT_COMMENT_SQL = """
 INSERT INTO "FocusStockComment" ("CommentDate", "StockCode", "StockName", "Comment")
@@ -2606,7 +2616,8 @@ class RealTimeFlowPanel(QObject):
 
         allowed: set[str] = set()
         for name in ("focused_codes", "rise_focus_codes",
-                     "drop_focus_codes", "delta_focus_codes"):
+                     "drop_focus_codes", "delta_focus_codes",
+                     "week_rise_focus_codes"):
             value = getattr(owner, name, None)
             if value:
                 allowed |= set(value)
@@ -3699,10 +3710,11 @@ class WeekRisePanel(QObject):
 
         menu.addSeparator()
 
-        already = owner is not None and owner.is_focused(code)
-        act_focus = menu.addAction("已在今日关注名单中" if already else "Add Focus")
-        act_focus.setData("focus")
-        act_focus.setEnabled(not already and owner is not None)
+        already_wr = owner is not None and owner.is_week_rise_focused(code)
+        act_wr_focus = menu.addAction(
+            "已在 WeekRiseFocusStock 中" if already_wr else "Add WeekRise Focus")
+        act_wr_focus.setData("week_rise_focus")
+        act_wr_focus.setEnabled(not already_wr and owner is not None)
 
         chosen = menu.exec(self.view.viewport().mapToGlobal(pos))
         if chosen is None:
@@ -3713,8 +3725,8 @@ class WeekRisePanel(QObject):
             owner.show_stock_flow(code, name)
         elif action == "copy":
             QApplication.clipboard().setText(code)
-        elif action == "focus" and owner is not None:
-            if owner.add_focus(code, name):
+        elif action == "week_rise_focus" and owner is not None:
+            if owner.add_week_rise_focus(code, name):
                 self.view.viewport().update()
 
 
@@ -4558,6 +4570,14 @@ class DeltaFocusPanel(SimpleFocusPanel):
     REMOVE_LABEL = "Remove Delta Focus"
     REMOVE_METHOD = "remove_delta_focus"
     TIP_NAME = DELTA_FOCUS_TABLE
+
+
+class WeekRiseFocusPanel(SimpleFocusPanel):
+    TABLE = WEEK_RISE_FOCUS_TABLE
+    DAYS = 40
+    REMOVE_LABEL = "Remove WeekRise Focus"
+    REMOVE_METHOD = "remove_week_rise_focus"
+    TIP_NAME = WEEK_RISE_FOCUS_TABLE
 
 
 # ------------------------- Delta 策略面板（第一个子页签） -------------------------
@@ -5722,6 +5742,7 @@ class Widget(QWidget):
         self.realtime_panel: RealTimeFlowPanel | None = None
         self.realtime_vip_panel: RealTimeFlowPanel | None = None
         self.week_rise_panel: WeekRisePanel | None = None
+        self.week_rise_focus_panel: WeekRiseFocusPanel | None = None
         self._detail_dialogs = []
         self.chart_ratio: QChartView | None = None
         self.chart_limit: QChartView | None = None
@@ -5730,6 +5751,7 @@ class Widget(QWidget):
         self.rise_focus_codes: set[str] = set()
         self.drop_focus_codes: set[str] = set()
         self.delta_focus_codes: set[str] = set()
+        self.week_rise_focus_codes: set[str] = set()
         self.important_codes: set[str] = set()   # 四个关注表中 FocusType = 1 的股票
         self.vip_codes: set[str] = set()         # VIP 表中的股票
         self._flow_cache: dict[str, tuple] = {}
@@ -5742,6 +5764,7 @@ class Widget(QWidget):
             self._reload_rise_focus_codes()
             self._reload_drop_focus_codes()
             self._reload_delta_focus_codes()
+            self._reload_week_rise_focus_codes()
             self._reload_important_codes()
             self._reload_vip_codes()
 
@@ -5877,6 +5900,23 @@ class Widget(QWidget):
         self.delta_focus_codes.update(codes)
         self._repaint_tables()
 
+    def _reload_week_rise_focus_codes(self):
+        codes: set[str] = set()
+        if self.db and self.db.isOpen():
+            query = QSqlQuery(self.db)
+            query.setForwardOnly(True)
+            if query.exec('SELECT DISTINCT "StockCode" FROM "%s"'
+                          % WEEK_RISE_FOCUS_TABLE):
+                while query.next():
+                    value = query.value(0)
+                    if value is not None:
+                        codes.add(_code_core(value))
+            query.finish()
+
+        self.week_rise_focus_codes.clear()
+        self.week_rise_focus_codes.update(codes)
+        self._repaint_tables()
+
     def _reload_important_codes(self):
         """重新加载四个关注表中 FocusType = 1 的股票，用于实时表浅橙标记。"""
         codes: set[str] = set()
@@ -5933,6 +5973,8 @@ class Widget(QWidget):
             self.realtime_vip_panel.view.viewport().update()
         if self.week_rise_panel is not None:
             self.week_rise_panel.view.viewport().update()
+        if self.week_rise_focus_panel is not None:
+            self.week_rise_focus_panel.view_focus.viewport().update()
 
     def _setup_finders(self):
         for table in self.tables:
@@ -5967,6 +6009,9 @@ class Widget(QWidget):
 
         if self.week_rise_panel is not None:
             self.finders.append(TableFinder(self.week_rise_panel.view, self))
+
+        if self.week_rise_focus_panel is not None:
+            self.finders.append(TableFinder(self.week_rise_focus_panel.view_focus, self))
 
         shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self)
         shortcut.activated.connect(self._on_find_shortcut)
@@ -6143,22 +6188,77 @@ class Widget(QWidget):
             page.setObjectName(WEEK_RISE_TAB_OBJECT)
             main.addTab(page, WEEK_RISE_TAB_TITLE)
 
+        # 子页签：0=最近 X 周上涨股票，1=WeekRiseFocusStock 关注列表
+        inner = page.findChild(QTabWidget)
+        if inner is None:
+            inner = QTabWidget(page)
+            inner.setObjectName(WEEK_RISE_TAB_OBJECT + "Inner")
+            self._layout_of(page).addWidget(inner)
+
+        while inner.count() < 2:
+            index = inner.count()
+            sub = QWidget()
+            sub.setObjectName("m_tabWeekRiseList" if index == 0
+                              else "m_tabWeekRiseFocusStock")
+            inner.addTab(sub, "Week Rise" if index == 0 else "WeekRise Focus")
+        inner.setCurrentIndex(0)
+
+        sub0 = inner.widget(0)
+        sub1 = inner.widget(1)
+
         view = page.findChild(QTableView, WEEK_RISE_VIEW_NAME)
         if view is None:
-            view = QTableView(page)
+            view = QTableView(sub0)
             view.setObjectName(WEEK_RISE_VIEW_NAME)
 
         view_flow = page.findChild(QTableView, WEEK_RISE_FLOW_VIEW_NAME)
         if view_flow is None:
-            view_flow = QTableView(page)
+            view_flow = QTableView(sub0)
             view_flow.setObjectName(WEEK_RISE_FLOW_VIEW_NAME)
 
-        splitter = page.findChild(QSplitter)
-        if splitter is None:
-            splitter = QSplitter(Qt.Orientation.Horizontal, page)
-            self._layout_of(page).addWidget(splitter)
+        self._place_week_rise_split(sub0, view, view_flow)
 
-        for item in (view, view_flow):
+        # 第二子页签：关注列表 + 选中行资金流
+        view_focus = page.findChild(QTableView, WEEK_RISE_FOCUS_VIEW_NAME)
+        view_focus_flow = page.findChild(QTableView,
+                                         WEEK_RISE_FOCUS_FLOW_VIEW_NAME)
+
+        if view_focus is None:
+            # UI 中第二页的左表可能沿用了其它名字，退而取该页第一张非资金流表
+            for candidate in sub1.findChildren(QTableView):
+                if candidate.objectName() in (WEEK_RISE_FOCUS_FLOW_VIEW_NAME,
+                                              WEEK_RISE_FLOW_VIEW_NAME):
+                    continue
+                view_focus = candidate
+                break
+        if view_focus is None:
+            view_focus = QTableView(sub1)
+            view_focus.setObjectName(WEEK_RISE_FOCUS_VIEW_NAME)
+
+        if view_focus_flow is None:
+            view_focus_flow = QTableView(sub1)
+            view_focus_flow.setObjectName(WEEK_RISE_FOCUS_FLOW_VIEW_NAME)
+
+        self._place_week_rise_split(sub1, view_focus, view_focus_flow)
+
+        self.week_rise_panel = WeekRisePanel(view, view_flow, self.db, self)
+        self.week_rise_focus_panel = WeekRiseFocusPanel(
+            view_focus, view_focus_flow, self.db, self)
+
+    @staticmethod
+    def _place_week_rise_split(sub: QWidget, view_left: QTableView,
+                               view_right: QTableView):
+        layout = sub.layout()
+        if layout is None:
+            layout = QVBoxLayout(sub)
+            layout.setContentsMargins(2, 2, 2, 2)
+
+        splitter = sub.findChild(QSplitter)
+        if splitter is None:
+            splitter = QSplitter(Qt.Orientation.Horizontal, sub)
+            layout.addWidget(splitter)
+
+        for item in (view_left, view_right):
             if splitter.indexOf(item) < 0:
                 splitter.addWidget(item)
 
@@ -6167,14 +6267,16 @@ class Widget(QWidget):
         splitter.setStretchFactor(1, 4)
         splitter.setSizes([520, 660])
 
-        view.setMinimumWidth(360)
-        view_flow.setMinimumWidth(440)
-
-        self.week_rise_panel = WeekRisePanel(view, view_flow, self.db, self)
+        view_left.setMinimumWidth(360)
+        view_right.setMinimumWidth(440)
 
     def refresh_week_rise_panel(self):
         if self.week_rise_panel is not None:
             self.week_rise_panel.refresh()
+
+    def refresh_week_rise_focus_panel(self):
+        if self.week_rise_focus_panel is not None:
+            self.week_rise_focus_panel.refresh()
 
     def show_realtime_history(self, code: str, name: str):
         meta = self.realtime_panel.meta if self.realtime_panel is not None else None
@@ -6784,6 +6886,9 @@ class Widget(QWidget):
     def is_delta_focused(self, code: str) -> bool:
         return _code_core(code) in self.delta_focus_codes
 
+    def is_week_rise_focused(self, code: str) -> bool:
+        return _code_core(code) in self.week_rise_focus_codes
+
     # ------------------------- 实时表来源（Source） -------------------------
     # 顺序即 Source 文本里的拼接顺序，分隔符见 REALTIME_SOURCE_SEP
     FOCUS_SOURCE_SPECS = (
@@ -6791,6 +6896,7 @@ class Widget(QWidget):
         ("Rise2LimitFocusStock", "rise_focus_codes"),
         ("Drop2LimitFocusStock", "drop_focus_codes"),
         ("DeltaFocusStock", "delta_focus_codes"),
+        ("WeekRiseFocusStock", "week_rise_focus_codes"),
     )
 
     def focus_source_for(self, code: str) -> str:
@@ -6996,6 +7102,7 @@ class Widget(QWidget):
         ("Rise2LimitFocusStock", "_reload_rise_focus_codes", "refresh_rise_focus_panel"),
         ("Drop2LimitFocusStock", "_reload_drop_focus_codes", "refresh_drop_focus_panel"),
         ("DeltaFocusStock", "_reload_delta_focus_codes", "refresh_delta_focus_panel"),
+        ("WeekRiseFocusStock", "_reload_week_rise_focus_codes", "refresh_week_rise_focus_panel"),
     )
 
     @staticmethod
@@ -7225,6 +7332,13 @@ class Widget(QWidget):
             self._reload_delta_focus_codes, self.refresh_delta_focus_panel,
             "已添加 Delta 关注", DELTA_FOCUS_TABLE)
 
+    def add_week_rise_focus(self, code: str, name: str) -> bool:
+        return self._add_focus(
+            INSERT_WEEK_RISE_FOCUS_SQL, code, name,
+            self._reload_week_rise_focus_codes,
+            self.refresh_week_rise_focus_panel,
+            "已添加 WeekRise 关注", WEEK_RISE_FOCUS_TABLE)
+
     def _delete_focus_row(self, db: QSqlDatabase, sql: str,
                           rowid, title: str, code: str, name: str,
                           table: str) -> bool:
@@ -7311,6 +7425,20 @@ class Widget(QWidget):
         if done:
             self._reload_delta_focus_codes()
             self.refresh_delta_focus_panel()
+            self._reload_important_codes()
+        return done
+
+    def remove_week_rise_focus(self, rowid, code: str, name: str) -> bool:
+        db = self._ensure_write_db()
+        if db is None:
+            return False
+
+        done = self._delete_focus_row(
+            db, DELETE_WEEK_RISE_FOCUS_SQL, rowid,
+            "Remove WeekRise Focus", code, name, WEEK_RISE_FOCUS_TABLE)
+        if done:
+            self._reload_week_rise_focus_codes()
+            self.refresh_week_rise_focus_panel()
             self._reload_important_codes()
         return done
 
@@ -7516,6 +7644,7 @@ class Widget(QWidget):
         self._reload_rise_focus_codes()
         self._reload_drop_focus_codes()
         self._reload_delta_focus_codes()
+        self._reload_week_rise_focus_codes()
         self._reload_important_codes()
         self._reload_vip_codes()
         for table in self.tables:
@@ -7530,6 +7659,7 @@ class Widget(QWidget):
         self.refresh_focus()
         self.refresh_realtime_panel()
         self.refresh_week_rise_panel()
+        self.refresh_week_rise_focus_panel()
         for finder in self.finders:
             finder.refresh()
 

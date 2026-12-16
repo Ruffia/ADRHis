@@ -23,7 +23,7 @@
     </rect>
    </property>
    <property name="currentIndex">
-    <number>5</number>
+    <number>3</number>
    </property>
    <widget class="QWidget" name="m_tabIndividualFundFlow">
     <attribute name="title">
@@ -127,7 +127,7 @@
       </rect>
      </property>
      <property name="currentIndex">
-      <number>0</number>
+      <number>2</number>
      </property>
      <widget class="QWidget" name="m_tabRise2LimitRecentDays">
       <attribute name="title">
@@ -220,7 +220,7 @@
       </rect>
      </property>
      <property name="currentIndex">
-      <number>0</number>
+      <number>1</number>
      </property>
      <widget class="QWidget" name="m_tabDrop2LimitRecentDays">
       <attribute name="title">
@@ -268,25 +268,68 @@
     <attribute name="title">
      <string>Week Rise</string>
     </attribute>
-    <widget class="QTableView" name="m_tableViewWeekRiseStock">
+    <widget class="QTabWidget" name="m_tabWidgetWeekRiseStock">
      <property name="geometry">
       <rect>
-       <x>3</x>
-       <y>2</y>
-       <width>361</width>
-       <height>650</height>
+       <x>0</x>
+       <y>0</y>
+       <width>1081</width>
+       <height>651</height>
       </rect>
      </property>
-    </widget>
-    <widget class="QTableView" name="m_tableViewWeekRiseStockFundFlow">
-     <property name="geometry">
-      <rect>
-       <x>379</x>
-       <y>5</y>
-       <width>700</width>
-       <height>640</height>
-      </rect>
+     <property name="currentIndex">
+      <number>0</number>
      </property>
+     <widget class="QWidget" name="m_tabWeekRiseStocks">
+      <attribute name="title">
+       <string>Week Rise Stocks</string>
+      </attribute>
+      <widget class="QTableView" name="m_tableViewWeekRiseStockFundFlow">
+       <property name="geometry">
+        <rect>
+         <x>376</x>
+         <y>4</y>
+         <width>691</width>
+         <height>640</height>
+        </rect>
+       </property>
+      </widget>
+      <widget class="QTableView" name="m_tableViewWeekRiseStock">
+       <property name="geometry">
+        <rect>
+         <x>5</x>
+         <y>3</y>
+         <width>361</width>
+         <height>650</height>
+        </rect>
+       </property>
+      </widget>
+     </widget>
+     <widget class="QWidget" name="m_tabWeekRiseFocusStock">
+      <attribute name="title">
+       <string>WeekRise Focus Stock</string>
+      </attribute>
+      <widget class="QTableView" name="m_tableViewWeekRiseFocusStock">
+       <property name="geometry">
+        <rect>
+         <x>2</x>
+         <y>3</y>
+         <width>301</width>
+         <height>620</height>
+        </rect>
+       </property>
+      </widget>
+      <widget class="QTableView" name="m_tableViewWeekRiseFocusStockFundFlow">
+       <property name="geometry">
+        <rect>
+         <x>312</x>
+         <y>4</y>
+         <width>761</width>
+         <height>621</height>
+        </rect>
+       </property>
+      </widget>
+     </widget>
     </widget>
    </widget>
    <widget class="QWidget" name="m_tabDeltaStrategyMain">
