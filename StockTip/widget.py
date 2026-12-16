@@ -81,6 +81,8 @@ REALTIME_DATE_LABEL_NAME = "m_lblRealtimeDate"
 FOCUS_DATE_TITLE = "关注日期"               # 实时 Focus 页新增的 FocusDate 列
 FOCUS_DATE_TABLES = ("FocusStock", "Rise2LimitFocusStock",
                      "Drop2LimitFocusStock", "DeltaFocusStock")
+MV_COL = "MV"                              # 资金流表新增的市值列（亿元）
+MV_TITLE = "MV(亿元)"
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
 
 # Week Rise 页签（连续周/月上涨 + 近 5 日净流入）
@@ -224,7 +226,7 @@ WITH cal AS (
 seqd AS (
     SELECT
         f."TradeDate", f."StockCode", f."StockName", f."Price", f."Rise",
-        f."FundFlow_MainForce",{inspect_col}
+        f."FundFlow_MainForce", f."MV",{inspect_col}
         c.dno AS mkt_dno,
         ROW_NUMBER() OVER (PARTITION BY f."StockCode" ORDER BY f."TradeDate") AS seq
     FROM "{table}" f
@@ -254,6 +256,7 @@ SELECT
     ROW_NUMBER() OVER (ORDER BY "StockCode", "TradeDate") AS "行号",
     "StockCode"          AS "股票代码",
     "StockName"          AS "名称",
+    "MV"                 AS "MV(亿元)",
     lu_date              AS "最近涨停日",
     "TradeDate"          AS "背离日",
     seq - lu_seq         AS "涨停后第几天",
@@ -272,6 +275,7 @@ DETAIL_SQL = {
             "TradeDate"                AS "交易日",
             "StockCode"                AS "股票代码",
             "StockName"                AS "名称",
+            "MV"                       AS "MV(亿元)",
             "Price"                    AS "收盘价",
             "Rise"                     AS "涨跌幅(%)",
             "FundFlow_MainForce"       AS "主力净流入(万元)",
@@ -289,6 +293,7 @@ DETAIL_SQL = {
             "TradeDate"          AS "交易日",
             "StockCode"          AS "股票代码",
             "StockName"          AS "名称",
+            "MV"                 AS "MV(亿元)",
             "Price"              AS "收盘价",
             "Rise"               AS "涨跌幅(%)",
             "FundFlow_MainForce" AS "主力净流入(万元)"
@@ -302,6 +307,7 @@ DETAIL_SQL = {
             "TradeDate"          AS "交易日",
             "StockCode"          AS "股票代码",
             "StockName"          AS "名称",
+            "MV"                 AS "MV(亿元)",
             "Price"              AS "收盘价",
             "Rise"               AS "涨跌幅(%)",
             "FundFlow_MainForce" AS "主力净流入(万元)"
@@ -351,7 +357,7 @@ VALUES (?, ?, ?, ?);
 UPDATE_COMMENT_SQL = """UPDATE "FocusStockComment" SET "Comment" = ? WHERE rowid = ?;"""
 
 STOCK_ROWS_SQL = """
-SELECT "TradeDate", "StockCode", "StockName", "Price", "Rise", "FundFlow_MainForce"
+SELECT "TradeDate", "StockCode", "StockName", "Price", "Rise", "FundFlow_MainForce", "MV"
 FROM "{table}"
 WHERE "StockCode" {op} ?
 ORDER BY "TradeDate";
@@ -360,9 +366,15 @@ ORDER BY "TradeDate";
 RANK_SQL = """
 SELECT "StockCode"      AS "StockCode",
        MAX("StockName") AS "StockName",
+       (SELECT m."MV"
+          FROM "IndividualFundFlow_DC" m
+         WHERE m."StockCode" = f."StockCode"
+           AND m."MV" IS NOT NULL
+         ORDER BY m."TradeDate" DESC
+         LIMIT 1)       AS "MV",
        COUNT(*)         AS "LimitCount",
        MAX("TradeDate") AS "LastDate"
-FROM "IndividualFundFlow_DC"
+FROM "IndividualFundFlow_DC" f
 WHERE "TradeDate" >= ? AND "Rise" >= 9.8 AND "Price" <= ?
 GROUP BY "StockCode"
 HAVING COUNT(*) >= ?
@@ -378,7 +390,7 @@ ORDER BY "LimitCount" DESC, "LastDate" DESC;
 DELTA_SQL = """
 WITH base AS (
     SELECT "TradeDate", "StockCode", "StockName", "Price", "FundFlow_MainForce",
-           ABS("FundFlow_MainForce") AS a
+           "MV", ABS("FundFlow_MainForce") AS a
     FROM "IndividualFundFlow_DC"
     WHERE "TradeDate" >= ?
       AND "FundFlow_MainForce" IS NOT NULL
@@ -411,7 +423,8 @@ SELECT "TradeDate"          AS "TradeDate",
        "StockName"          AS "StockName",
        "Price"              AS "Price",
        "FundFlow_MainForce" AS "Flow",
-       avg_prev             AS "AvgPrev"
+       avg_prev             AS "AvgPrev",
+       "MV"                 AS "MV"
 FROM win
 WHERE n_prev = ?
   AND avg_prev > 0
@@ -744,6 +757,11 @@ def _merge_flows(rows_by_table: dict[str, list[list]], code: str):
         base = dc_row or xq_row or ths_row
         price = base[3] if base else None
         rise = base[4] if base else None
+        mv = None
+        for row in (dc_row, xq_row, ths_row):
+            if row is not None and len(row) > 6 and row[6] is not None:
+                mv = row[6]
+                break
 
         merged.append((
             date,
@@ -754,6 +772,7 @@ def _merge_flows(rows_by_table: dict[str, list[list]], code: str):
             xq_row[5] if xq_row else None,
             dc_row[5] if dc_row else None,
             ths_row[5] if ths_row else None,
+            mv,
         ))
 
     counts = {
@@ -762,6 +781,90 @@ def _merge_flows(rows_by_table: dict[str, list[list]], code: str):
         "THS": len(maps[THS_TABLE]),
     }
     return merged, counts, matched
+
+
+def _mv_map_for_date(db: QSqlDatabase, trade_date: str) -> dict[str, float]:
+    """指定交易日各股票的 MV（亿元）：优先 DC，其次 XQ、THS。"""
+    out: dict[str, float] = {}
+    date = str(trade_date or "")[:10]
+    if not date:
+        return out
+
+    for table in (DC_TABLE, XQ_TABLE, THS_TABLE):
+        try:
+            rows = _query_bound(
+                db,
+                'SELECT "StockCode", "MV" FROM "%s" WHERE "TradeDate" = ?' % table,
+                [date])
+        except Exception:
+            continue
+
+        for r in rows:
+            if not r or r[0] is None or r[1] is None:
+                continue
+            core = _code_core(r[0])
+            if not core or core in out:
+                continue
+            try:
+                out[core] = float(r[1])
+            except (TypeError, ValueError):
+                continue
+
+    return out
+
+
+def _latest_mv_map(db: QSqlDatabase) -> dict[str, float]:
+    """每只股票最近的 MV（亿元），来自 DC 表最近交易日。"""
+    try:
+        rows = _query_bound(
+            db,
+            'SELECT "StockCode", "MV" FROM "IndividualFundFlow_DC" '
+            'WHERE "TradeDate" = (SELECT MAX("TradeDate") FROM "IndividualFundFlow_DC")',
+            [])
+    except Exception:
+        return {}
+
+    out: dict[str, float] = {}
+    for r in rows:
+        if not r or r[0] is None or r[1] is None:
+            continue
+        core = _code_core(r[0])
+        if not core:
+            continue
+        try:
+            out[core] = float(r[1])
+        except (TypeError, ValueError):
+            continue
+
+    return out
+
+
+def _mv_history_map(db: QSqlDatabase, code: str) -> dict[str, float]:
+    """某只股票各交易日的 MV（亿元）：优先 DC，其次 XQ、THS。"""
+    out: dict[str, float] = {}
+    for table in (DC_TABLE, XQ_TABLE, THS_TABLE):
+        try:
+            rows = _load_stock_rows(db, table, code)
+        except Exception:
+            continue
+        for r in rows:
+            if not r or len(r) < 7:
+                continue
+            date = str(r[0])[:10]
+            if not date or date in out or r[6] is None:
+                continue
+            try:
+                out[date] = float(r[6])
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _clean_mv(value):
+    try:
+        return None if value is None else round(float(value), 2)
+    except (TypeError, ValueError):
+        return None
 
 
 def _sparse_labels(labels: list[str], step: int = 2) -> list[str]:
@@ -1777,7 +1880,7 @@ class RealTimeFlowDelegate(ThresholdColorDelegate):
     """
 
     SKIP_TITLES = (ROW_NO_TITLE, REALTIME_CODE_TITLE,
-                   REALTIME_NAME_TITLE, FOCUS_DATE_TITLE,
+                   REALTIME_NAME_TITLE, FOCUS_DATE_TITLE, MV_TITLE,
                    REALTIME_SOURCE_TITLE,
                    REALTIME_PRICE_TITLE, REALTIME_RISE_TITLE)
 
@@ -2265,6 +2368,7 @@ class RealTimeHistoryDialog(QDialog):
                 return None
 
         records = []
+        mv_map = _mv_history_map(self.db, self.code)
         for r in rows:
             values = []
             for i in range(len(self.times)):
@@ -2274,10 +2378,12 @@ class RealTimeHistoryDialog(QDialog):
                 except (TypeError, ValueError):
                     values.append(None)
 
+            date_text = str(r[0])[:10] if r[0] is not None else ""
             records.append((
-                str(r[0])[:10] if r[0] is not None else "",
+                date_text,
                 r[1] if len(r) > 1 else self.code,
                 (_cell(r, name_idx) or ""),
+                mv_map.get(date_text),
                 (_cell(r, source_idx) or ""),
                 _num(r, price_idx),
                 _num(r, rise_idx),
@@ -2300,7 +2406,7 @@ class RealTimeHistoryDialog(QDialog):
         has_price = bool(getattr(self, "has_price", False))
         has_rise = bool(getattr(self, "has_rise", False))
 
-        headers = ["交易日", "股票代码", "股票名称"]
+        headers = ["交易日", "股票代码", "股票名称", MV_TITLE]
         if has_source:
             headers.append(REALTIME_SOURCE_TITLE)
         if has_price:
@@ -2318,8 +2424,8 @@ class RealTimeHistoryDialog(QDialog):
         self.model.setColumnCount(len(headers))
         self.model.setHorizontalHeaderLabels(headers)
 
-        for date, code, name, source, price, rise, values in self.records:
-            cells = [date, code, name]
+        for date, code, name, mv, source, price, rise, values in self.records:
+            cells = [date, code, name, _clean_mv(mv)]
             if has_source:
                 cells.append(source)
             if has_price:
@@ -2359,7 +2465,7 @@ class RealTimeHistoryDialog(QDialog):
         skipped_note = ""
         if self.records:
             starts = []
-            for _d, _c, _n, _s, _p, _r, values in self.records:
+            for _d, _c, _n, _mv, _s, _p, _r, values in self.records:
                 idx = next((i for i, v in enumerate(values) if v is not None), None)
                 if idx is not None:
                     starts.append(idx)
@@ -2783,6 +2889,7 @@ class RealTimeFlowPanel(QObject):
         headers = [ROW_NO_TITLE, REALTIME_CODE_TITLE]
         if has_name:
             headers.append(REALTIME_NAME_TITLE)
+        headers.append(MV_TITLE)
         if show_date:
             headers.append(FOCUS_DATE_TITLE)
         if has_source:
@@ -2795,12 +2902,15 @@ class RealTimeFlowPanel(QObject):
         for i in range(1, len(used_times)):
             headers.append("%s-%s" % (used_times[i], used_times[i - 1]))
 
+        mv_map = _mv_map_for_date(self.db, trade_date)
+
         data = []
         for seq, (code, name, source, price, rise, _concern, values) in enumerate(
                 raw_rows, start=1):
             cells = [seq, code]
             if has_name:
                 cells.append(name)
+            cells.append(_clean_mv(mv_map.get(_code_core(code))))
             if show_date:
                 cells.append(focus_dates.get(_code_core(code), ""))
             if has_source:
@@ -3182,7 +3292,8 @@ class WeekRisePanel(QObject):
     数据来源 IndividualFundFlow_DC。
     """
 
-    BASE_HEADERS = ["行号", "股票代码", "股票名称", "最新价", "近5日净流入(万元)"]
+    BASE_HEADERS = ["行号", "股票代码", "股票名称", MV_TITLE,
+                    "最新价", "近5日净流入(万元)"]
     FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
                     "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
                     "主力资金流入THS(万元)"]
@@ -3357,7 +3468,7 @@ class WeekRisePanel(QObject):
 
         sql = (
             'SELECT "TradeDate", "StockCode", "StockName", "Price", '
-            '"FundFlow_MainForce" FROM "IndividualFundFlow_DC" '
+            '"FundFlow_MainForce", "MV" FROM "IndividualFundFlow_DC" '
             'WHERE "TradeDate" >= ? AND "TradeDate" <= ? '
             'ORDER BY "StockCode", "TradeDate"'
         )
@@ -3380,7 +3491,8 @@ class WeekRisePanel(QObject):
             if not core:
                 continue
             by_code.setdefault(core, []).append(
-                (date_text, str(r[1]), r[2] or "", r[3], r[4]))
+                (date_text, str(r[1]), r[2] or "", r[3], r[4],
+                 r[5] if len(r) > 5 else None))
 
         results = []
         for core, points in by_code.items():
@@ -3401,7 +3513,7 @@ class WeekRisePanel(QObject):
             monthly: dict[tuple, tuple] = {}
             flow_by_date: dict[str, float] = {}
 
-            for day, _raw, _name, price, flow in points:
+            for day, _raw, _name, price, flow, _mv in points:
                 try:
                     price_value = float(price)
                 except (TypeError, ValueError):
@@ -3436,19 +3548,21 @@ class WeekRisePanel(QObject):
                 continue
 
             results.append((
-                points[-1][1], points[-1][2], price_anchor, net_sum,
+                points[-1][1], points[-1][2], points[-1][5] if len(points[-1]) > 5 else None,
+                price_anchor, net_sum,
                 week_changes, month_changes,
             ))
 
-        results.sort(key=lambda item: item[3], reverse=True)
+        results.sort(key=lambda item: item[4], reverse=True)
 
         headers = list(self.BASE_HEADERS) + [
             "周涨幅%d" % i for i in range(1, self.weeks + 1)]
 
         data = []
-        for seq, (code, name, price, net_sum, week_changes, _m) in enumerate(
+        for seq, (code, name, mv, price, net_sum, week_changes, _m) in enumerate(
                 results, start=1):
-            values = [seq, code, name, round(price, 2), round(net_sum, 2)]
+            values = [seq, code, name, _clean_mv(mv),
+                      round(price, 2), round(net_sum, 2)]
             values += [round(c, 2) for c in week_changes]
             data.append(tuple(values))
 
@@ -3607,20 +3721,20 @@ class WeekRisePanel(QObject):
 # ------------------------- 涨停 / 跌停明细面板 -------------------------
 class LimitStocksPanel(QObject):
     HEADERS = [
-        "行号", "交易日期", "股票代码", "股票名称",
+        "行号", "交易日期", "股票代码", "股票名称", MV_TITLE,
         "价格", "涨幅(%)",
         "主力资金流入XQ(万元)", "主力资金流入DC(万元)", "主力资金流入THS(万元)",
     ]
     HEADERS_COMPACT = [
-        "行号", "交易日期", "股票代码", "股票名称", "价格", "涨幅(%)",
+        "行号", "交易日期", "股票代码", "股票名称", MV_TITLE, "价格", "涨幅(%)",
     ]
     FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
                     "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
                     "主力资金流入THS(万元)"]
     FLOW_DAYS = 40
 
-    COL_NO, COL_DATE, COL_CODE, COL_NAME = 0, 1, 2, 3
-    COL_PRICE, COL_RISE, COL_XQ, COL_DC, COL_THS = 4, 5, 6, 7, 8
+    COL_NO, COL_DATE, COL_CODE, COL_NAME, COL_MV = 0, 1, 2, 3, 4
+    COL_PRICE, COL_RISE, COL_XQ, COL_DC, COL_THS = 5, 6, 7, 8, 9
 
     def __init__(self, view: QTableView, db: QSqlDatabase, direction: str,
                  owner: "Widget" = None, view_flow: QTableView | None = None):
@@ -3725,7 +3839,7 @@ class LimitStocksPanel(QObject):
 
         dc_sql = (
             'SELECT "TradeDate", "StockCode", "StockName", "Price", "Rise", '
-            '"FundFlow_MainForce" '
+            '"FundFlow_MainForce", "MV" '
             'FROM "IndividualFundFlow_DC" '
             'WHERE "TradeDate" >= ? AND "Rise" ' + cond +
             ' AND "Price" <= ? '
@@ -3742,7 +3856,7 @@ class LimitStocksPanel(QObject):
         if not dc_rows:
             fallback_sql = (
                 'SELECT "TradeDate", "StockCode", "StockName", "Price", "Rise", '
-                '"FundFlow_MainForce" '
+                '"FundFlow_MainForce", "MV" '
                 'FROM "IndividualFundFlow_DC" WHERE "Rise" ' + cond +
                 ' AND "Price" <= ? '
                 ' ORDER BY "TradeDate" DESC, ' + order + ' LIMIT 2000'
@@ -3760,7 +3874,8 @@ class LimitStocksPanel(QObject):
             for seq, r in enumerate(dc_rows, start=1):
                 date = str(r[0])[:10]
                 code, name, price, rise = r[1], r[2], r[3], r[4]
-                rows.append((seq, date, code, name, price, rise))
+                mv = r[6] if len(r) > 6 else None
+                rows.append((seq, date, code, name, _clean_mv(mv), price, rise))
         else:
             xq_map = self._flow_map(XQ_TABLE, cutoff)
             ths_map = self._flow_map(THS_TABLE, cutoff)
@@ -3768,8 +3883,9 @@ class LimitStocksPanel(QObject):
             for seq, r in enumerate(dc_rows, start=1):
                 date = str(r[0])[:10]
                 code, name, price, rise, dc_flow = r[1], r[2], r[3], r[4], r[5]
+                mv = r[6] if len(r) > 6 else None
                 key = (date, _code_core(code))
-                rows.append((seq, date, code, name, price, rise,
+                rows.append((seq, date, code, name, _clean_mv(mv), price, rise,
                              xq_map.get(key), dc_flow, ths_map.get(key)))
 
         self._render(rows)
@@ -3949,12 +4065,12 @@ class LimitStocksPanel(QObject):
 
 # ------------------------- 涨停次数排名 + 个股资金流面板 -------------------------
 class LimitRankingPanel(QObject):
-    RANK_HEADERS = ["行号", "股票代码", "股票名称", "涨停次数", "最近涨停日"]
+    RANK_HEADERS = ["行号", "股票代码", "股票名称", MV_TITLE, "涨停次数", "最近涨停日"]
     FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
                     "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
                     "主力资金流入THS(万元)"]
 
-    COL_RANK_NO, COL_CODE, COL_NAME, COL_COUNT, COL_LAST = 0, 1, 2, 3, 4
+    COL_RANK_NO, COL_CODE, COL_NAME, COL_MV, COL_COUNT, COL_LAST = 0, 1, 2, 3, 4, 5
     COL_FLOW_DATE, COL_FLOW_PRICE, COL_FLOW_RISE = 0, 1, 2
     COL_FLOW_XQ, COL_FLOW_DC, COL_FLOW_THS = 3, 4, 5
 
@@ -4046,8 +4162,12 @@ class LimitRankingPanel(QObject):
     def _render_rank(self, rows: list[list]):
         self.model_rank.removeRows(0, self.model_rank.rowCount())
         for seq, r in enumerate(rows, start=1):
-            code, name, count, last_date = r[0], r[1], r[2], r[3]
-            values = (seq, code, name, int(count or 0), str(last_date)[:10])
+            code, name = r[0], r[1]
+            mv = r[2] if len(r) > 2 else None
+            count = r[3] if len(r) > 3 else None
+            last_date = r[4] if len(r) > 4 else None
+            values = (seq, code, name, _clean_mv(mv),
+                      int(count or 0), str(last_date)[:10])
             self.model_rank.appendRow(self._make_items(values))
         self._refit()
 
@@ -4158,14 +4278,15 @@ class SimpleFocusPanel(QObject):
     REMOVE_METHOD = ""
     TIP_NAME = ""
 
-    HEADERS = ["行号", "_rowid", "关注日期", "股票代码", "股票名称", "_focus_type"]
+    HEADERS = ["行号", "_rowid", "关注日期", "股票代码", "股票名称",
+               MV_TITLE, "_focus_type"]
     FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
                     "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
                     "主力资金流入THS(万元)"]
 
     COL_NO = 0
     COL_ROWID, COL_DATE, COL_CODE, COL_NAME = 1, 2, 3, 4
-    COL_TYPE = 5
+    COL_TYPE = 6
 
     def __init__(self, view_focus: QTableView, view_flow: QTableView,
                  db: QSqlDatabase, owner: "Widget" = None):
@@ -4241,6 +4362,7 @@ class SimpleFocusPanel(QObject):
 
         current_code = self._current_code()
         previous_row = self.view_focus.currentIndex().row()
+        mv_map = _latest_mv_map(self.db)
 
         self.model_focus.removeRows(0, self.model_focus.rowCount())
         for seq, r in enumerate(rows, start=1):
@@ -4257,6 +4379,7 @@ class SimpleFocusPanel(QObject):
                       str(date)[:10] if date is not None else "",
                       "" if code is None else str(code),
                       "" if name is None else str(name),
+                      _clean_mv(mv_map.get(_code_core(code))),
                       ftype)
             self.model_focus.appendRow(self._make_items(values))
 
@@ -4441,14 +4564,14 @@ class DeltaFocusPanel(SimpleFocusPanel):
 class DeltaStrategyPanel(QObject):
     """左表：Delta 命中的股票；右表：该股最近 40 日资金流（XQ/DC/THS），命中日标黄。"""
 
-    HEADERS = ["行号", "交易日期", "股票代码", "股票名称",
+    HEADERS = ["行号", "交易日期", "股票代码", "股票名称", MV_TITLE,
                "价格", "净流入(万元)", "占比(%)"]
     FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
                     "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
                     "主力资金流入THS(万元)"]
 
-    COL_NO, COL_DATE, COL_CODE, COL_NAME = 0, 1, 2, 3
-    COL_PRICE, COL_FLOW, COL_RATIO = 4, 5, 6
+    COL_NO, COL_DATE, COL_CODE, COL_NAME, COL_MV = 0, 1, 2, 3, 4
+    COL_PRICE, COL_FLOW, COL_RATIO = 5, 6, 7
 
     def __init__(self, view_delta: QTableView, view_flow: QTableView,
                  db: QSqlDatabase, owner: "Widget" = None):
@@ -4567,6 +4690,7 @@ class DeltaStrategyPanel(QObject):
         for seq, r in enumerate(rows, start=1):
             date, code, name, price, flow, avg_prev = (
                 r[0], r[1], r[2], r[3], r[4], r[5])
+            mv = r[6] if len(r) > 6 else None
             try:
                 price_v = None if price is None else round(float(price), 2)
             except (TypeError, ValueError):
@@ -4578,7 +4702,7 @@ class DeltaStrategyPanel(QObject):
             except (TypeError, ValueError):
                 flow_v, ratio = None, None
 
-            values = (seq, str(date)[:10], code, name, price_v,
+            values = (seq, str(date)[:10], code, name, _clean_mv(mv), price_v,
                       None if flow_v is None else round(flow_v, 2),
                       None if ratio is None else round(ratio, 1))
             self.model_delta.appendRow(self._make_items(values))
@@ -4784,7 +4908,7 @@ class StockDetailDialog(QDialog):
 # ------------------------- 资金流向窗口（XQ / DC / THS） -------------------------
 class StockFlowDialog(QDialog):
     HEADERS = [
-        "交易日", "股票代码", "股票名称", "收盘价", "涨幅(%)",
+        "交易日", "股票代码", "股票名称", MV_TITLE, "收盘价", "涨幅(%)",
         "主力净流入XQ(万元)", "主力净流入DC(万元)", "主力净流入THS(万元)",
     ]
 
@@ -4845,7 +4969,9 @@ class StockFlowDialog(QDialog):
     def _render(self, rows: list[tuple]):
         self.model.removeRows(0, self.model.rowCount())
         for row in rows:
-            values = list(row[:5]) + [row[5], row[6], row[7]]
+            mv = row[8] if len(row) > 8 else None
+            values = [row[0], row[1], row[2], _clean_mv(mv),
+                      row[3], row[4], row[5], row[6], row[7]]
             items = []
             for value in values:
                 item = QStandardItem()
@@ -4929,6 +5055,12 @@ class FocusStockPanel(QObject):
                "FocusDate" AS "关注日期",
                "StockCode" AS "股票代码",
                "StockName" AS "名称",
+               (SELECT m."MV"
+                  FROM "IndividualFundFlow_DC" m
+                 WHERE {mv_code} = {mv_focus}
+                   AND m."MV" IS NOT NULL
+                 ORDER BY m."TradeDate" DESC
+                 LIMIT 1) AS "MV(亿元)",
                CASE "FocusType" WHEN 1 THEN '重点关注' ELSE '普通关注' END AS "关注类型",
                "FocusType" AS "_focus_type"
         FROM "FocusStock"
@@ -4954,7 +5086,7 @@ class FocusStockPanel(QObject):
         self.model_flow.setHorizontalHeaderLabels(self.FLOW_HEADERS)
         self._col_code = 3
         self._col_name = 4
-        self._col_type = 6
+        self._col_type = 7
         self._col_rowid = 1
 
         for view in (view_focus, view_flow):
@@ -5005,7 +5137,11 @@ class FocusStockPanel(QObject):
             value = self.model_focus.index(index.row(), self._col_code).data()
             previous_code = "" if value is None else str(value)
 
-        self.model_focus.setQuery(self.FOCUS_SQL, self.db)
+        self.model_focus.setQuery(
+            self.FOCUS_SQL.format(
+                mv_code=_norm('m."StockCode"'),
+                mv_focus=_norm('"FocusStock"."StockCode"')),
+            self.db)
         err = self.model_focus.lastError()
         if err.isValid():
             QMessageBox.warning(self.view_focus, "关注名单查询失败", err.text())
