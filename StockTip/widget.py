@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
     QHeaderView, QAbstractItemView, QPushButton, QSplitter, QTableView,
     QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolTip,
-    QVBoxLayout, QStyledItemDelegate, QStyle,
+    QVBoxLayout, QStyledItemDelegate, QStyle, QSizePolicy, QLayout,
 )
 from PySide6.QtCharts import (
     QBarCategoryAxis, QBarSeries, QBarSet, QChart, QChartView,
@@ -80,7 +80,8 @@ REALTIME_CONCERN_COL = "Concern"          # 关注标记：0=不关注，1=关�
 REALTIME_DATE_LABEL_NAME = "m_lblRealtimeDate"
 FOCUS_DATE_TITLE = "关注日期"               # 实时 Focus 页新增的 FocusDate 列
 FOCUS_DATE_TABLES = ("FocusStock", "Rise2LimitFocusStock",
-                     "Drop2LimitFocusStock", "DeltaFocusStock")
+                     "Drop2LimitFocusStock", "DeltaFocusStock",
+                     "WeekRiseFocusStock")
 MV_COL = "MV"                              # 资金流表新增的市值列（亿元）
 MV_TITLE = "MV(亿元)"
 TIME_COL_RE = re.compile(r"^T\d{4}$")     # T0945 / T1000 / T1015 ...
@@ -622,11 +623,14 @@ def _inspect_realtime_table(db: QSqlDatabase):
          if c.lower() in ("rise", "pctchange", "changepercent", "risepct")), None)
     concern_col = pick(REALTIME_CONCERN_COL, "Marked", "IsConcern") or next(
         (c for c in cols if c.lower() in ("concern", "marked", "isconcern")), None)
+    mv_col = pick(MV_COL, "MarketValue", "MarketCap") or next(
+        (c for c in cols if c.lower() in ("mv", "marketvalue", "marketcap")), None)
 
     if name_col is None:
         rest = [c for c in cols
                 if c not in times
-                and c not in (date_col, code_col, source_col, price_col, rise_col)]
+                and c not in (date_col, code_col, source_col, price_col,
+                              rise_col, concern_col, mv_col)]
         name_col = rest[0] if rest else None
 
     return {
@@ -637,6 +641,7 @@ def _inspect_realtime_table(db: QSqlDatabase):
         "price": price_col,
         "rise": rise_col,
         "concern": concern_col,
+        "mv": mv_col,
         "times": times,
         "all": cols,
     }
@@ -2315,6 +2320,7 @@ class RealTimeHistoryDialog(QDialog):
         source_col = meta.get("source")
         price_col = meta.get("price")
         rise_col = meta.get("rise")
+        mv_col = meta.get("mv")
         if not date_col:
             self.status.setText(f"{REALTIME_TABLE} 中没有日期列")
             return
@@ -2328,6 +2334,8 @@ class RealTimeHistoryDialog(QDialog):
             select_cols.append(price_col)
         if rise_col:
             select_cols.append(rise_col)
+        if mv_col:
+            select_cols.append(mv_col)
         select_cols += self.times
 
         where = CODE_NORM.format(col='"%s"' % code_col)
@@ -2352,6 +2360,7 @@ class RealTimeHistoryDialog(QDialog):
         has_source = source_col is not None
         has_price = price_col is not None
         has_rise = rise_col is not None
+        has_mv = mv_col is not None
         self.has_source = has_source
         self.has_price = has_price
         self.has_rise = has_rise
@@ -2365,6 +2374,8 @@ class RealTimeHistoryDialog(QDialog):
         cursor += 1 if has_price else 0
         rise_idx = cursor if has_rise else -1
         cursor += 1 if has_rise else 0
+        mv_idx = cursor if has_mv else -1
+        cursor += 1 if has_mv else 0
         time_start = cursor
 
         def _cell(row, idx):
@@ -2378,7 +2389,6 @@ class RealTimeHistoryDialog(QDialog):
                 return None
 
         records = []
-        mv_map = _mv_history_map(self.db, self.code)
         for r in rows:
             values = []
             for i in range(len(self.times)):
@@ -2393,7 +2403,7 @@ class RealTimeHistoryDialog(QDialog):
                 date_text,
                 r[1] if len(r) > 1 else self.code,
                 (_cell(r, name_idx) or ""),
-                mv_map.get(date_text),
+                _num(r, mv_idx),
                 (_cell(r, source_idx) or ""),
                 _num(r, price_idx),
                 _num(r, rise_idx),
@@ -2781,6 +2791,7 @@ class RealTimeFlowPanel(QObject):
         has_price = meta.get("price") is not None
         has_rise = meta.get("rise") is not None
         has_concern = meta.get("concern") is not None
+        has_mv = meta.get("mv") is not None
         self.has_concern = has_concern
 
         select_cols = [meta["code"]]
@@ -2794,6 +2805,8 @@ class RealTimeFlowPanel(QObject):
             select_cols.append(meta["rise"])
         if has_concern:
             select_cols.append(meta["concern"])
+        if has_mv:
+            select_cols.append(meta["mv"])
         select_cols += times
 
         sql = 'SELECT %s FROM "%s" WHERE "%s" = ?' % (
@@ -2824,6 +2837,8 @@ class RealTimeFlowPanel(QObject):
         cursor += 1 if has_rise else 0
         concern_idx = cursor if has_concern else -1
         cursor += 1 if has_concern else 0
+        mv_idx = cursor if has_mv else -1
+        cursor += 1 if has_mv else 0
         time_start = cursor
 
         def _cell(row, idx):
@@ -2860,6 +2875,7 @@ class RealTimeFlowPanel(QObject):
                 _num(r, rise_idx),
                 _concern(r),
                 values,
+                _num(r, mv_idx),
             ))
 
         # 去重（同一代码的不同写法只保留一行）+ 过滤已不在任何关注表的孤儿行
@@ -2891,7 +2907,7 @@ class RealTimeFlowPanel(QObject):
 
         # 起点：最早有数据的时点（T0945 没数据就自动退到 T1000 / T1015 …）
         start = _first_observed_index(
-            [v for (_c, _n, _s, _p, _r, _m, v) in raw_rows])
+            [v for (_c, _n, _s, _p, _r, _m, v, _mv) in raw_rows])
         used_times = list(times[start:]) or list(times)
         if not used_times:
             start = 0
@@ -2913,15 +2929,13 @@ class RealTimeFlowPanel(QObject):
         for i in range(1, len(used_times)):
             headers.append("%s-%s" % (used_times[i], used_times[i - 1]))
 
-        mv_map = _mv_map_for_date(self.db, trade_date)
-
         data = []
-        for seq, (code, name, source, price, rise, _concern, values) in enumerate(
+        for seq, (code, name, source, price, rise, _concern, values, mv) in enumerate(
                 raw_rows, start=1):
             cells = [seq, code]
             if has_name:
                 cells.append(name)
-            cells.append(_clean_mv(mv_map.get(_code_core(code))))
+            cells.append(_clean_mv(mv))
             if show_date:
                 cells.append(focus_dates.get(_code_core(code), ""))
             if has_source:
@@ -2977,7 +2991,8 @@ class RealTimeFlowPanel(QObject):
         else:
             date_note = (
                 f"；{FOCUS_DATE_TITLE}取该股票在 FocusStock / Rise2LimitFocusStock / "
-                f"Drop2LimitFocusStock / DeltaFocusStock 中最近的日期，并按此日期降序排列")
+                f"Drop2LimitFocusStock / DeltaFocusStock / WeekRiseFocusStock "
+                f"中最近的日期，并按此日期降序排列")
 
         self.view.setToolTip(
             f"{REALTIME_TABLE} · 交易日 {trade_date}：{len(data)} 行；"
@@ -5786,7 +5801,82 @@ class Widget(QWidget):
             self._setup_week_rise_tab()
             self._setup_finders()
 
+        self._apply_responsive_layout()
+
         QShortcut(QKeySequence("F5"), self, activated=self.reload_all)
+
+    def _apply_responsive_layout(self):
+        """补全布局：原 UI 使用绝对定位，窗口放大时控件不会跟着伸展。
+
+        1) 主窗口根布局承载 m_tabWidgetMain，占满窗口；
+        2) 所有 QTabWidget（含子页签）设为 Expanding 并纳入所在页面的布局；
+        3) 页面中未进入布局的直接子控件补充进页面布局。
+        """
+        main = self.ui.m_tabWidgetMain
+
+        root_layout = self.layout()
+        if root_layout is None:
+            root_layout = QVBoxLayout(self)
+            root_layout.setContentsMargins(6, 6, 6, 6)
+            root_layout.setSpacing(4)
+        if root_layout.indexOf(main) < 0:
+            root_layout.addWidget(main, 1)
+
+        for tab in [main] + self.findChildren(QTabWidget):
+            if tab is None:
+                continue
+            tab.setSizePolicy(QSizePolicy.Policy.Expanding,
+                              QSizePolicy.Policy.Expanding)
+
+            parent = tab.parentWidget()
+            if parent is None or parent is self:
+                continue
+            parent_layout = parent.layout()
+            if parent_layout is None:
+                parent_layout = QVBoxLayout(parent)
+                parent_layout.setContentsMargins(2, 2, 2, 2)
+            if not self._layout_contains(parent_layout, tab):
+                parent_layout.addWidget(tab)
+
+        # 页面内仍停留在“绝对定位”状态的直接子控件，全部纳入页面布局
+        pages = [self]
+        for tab in [main] + self.findChildren(QTabWidget):
+            if tab is None:
+                continue
+            for i in range(tab.count()):
+                page = tab.widget(i)
+                if page is not None:
+                    pages.append(page)
+
+        for page in pages:
+            children = [w for w in page.children()
+                        if isinstance(w, QWidget) and w.parentWidget() is page
+                        and w.isWindow() is False]
+            if not children:
+                continue
+            layout = page.layout()
+            # 页面有多个直接子控件却没有布局时，才补布局；已有布局则补漏
+            if layout is None:
+                layout = QVBoxLayout(page)
+                layout.setContentsMargins(2, 2, 2, 2)
+            for child in children:
+                if not self._layout_contains(layout, child):
+                    layout.addWidget(child)
+
+    @staticmethod
+    def _layout_contains(layout, widget) -> bool:
+        """递归判断 widget 是否已在 layout（或其子布局）中。"""
+        if layout is None:
+            return False
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            if item is None:
+                continue
+            if item.widget() is widget:
+                return True
+            if isinstance(item, QLayout) and Widget._layout_contains(item, widget):
+                return True
+        return False
 
     def _init_db(self):
         if not DB_PATH.exists():
