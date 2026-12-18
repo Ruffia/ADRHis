@@ -2048,16 +2048,46 @@ class DropFocusRowDelegate(ThresholdColorDelegate):
 
 
 class WeekRiseFocusDelegate(ThresholdColorDelegate):
-    """Week Rise 表：已在 FocusStock 中 → 整行浅绿底。"""
+    """Week Rise 表：
+    已在 FocusStock 中 → 整行浅绿底；
+    已在 WeekRiseFocusStock 中 → 整行浅蓝底（优先显示）。
+    """
 
     FOCUS_BG = QColor("#C8E6C9")
     FOCUS_FG_NEW = QColor("#1B5E20")
+
+    WEEK_RISE_BG = QColor("#BBDEFB")
+    WEEK_RISE_FG = QColor("#0D47A1")
+
+    def __init__(self, parent=None, focused_codes: set[str] | None = None,
+                 week_rise_codes: set[str] | None = None):
+        super().__init__(parent, focused_codes)
+        self.week_rise_codes = (week_rise_codes if week_rise_codes is not None
+                                else set())
+
+    def _is_week_rise_row(self, index) -> bool:
+        if not self.week_rise_codes:
+            return False
+        model = index.model()
+        col = self._code_column(model)
+        if col < 0:
+            return False
+        value = model.index(index.row(), col).data()
+        if value is None:
+            return False
+        return _code_core(value) in self.week_rise_codes
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
 
         if option.state & QStyle.StateFlag.State_Selected:
             return
+
+        if self._is_week_rise_row(index):
+            option.backgroundBrush = QBrush(self.WEEK_RISE_BG)
+            option.palette.setColor(QPalette.ColorRole.Text, self.WEEK_RISE_FG)
+            return
+
         if not self._is_focused_row(index):
             return
 
@@ -3344,10 +3374,15 @@ class WeekRisePanel(QObject):
         self.model_flow = QStandardItemModel(0, len(self.FLOW_HEADERS), self)
         self.model_flow.setHorizontalHeaderLabels(self.FLOW_HEADERS)
 
-        # 与 FocusStock 共享同一集合（Widget 内部就地更新），用于整行标记
+        # 与 FocusStock / WeekRiseFocusStock 共享同一集合（Widget 内部就地更新），用于整行标记
         self.focused_codes: set[str] = (
             owner.focused_codes
             if owner is not None and hasattr(owner, "focused_codes")
+            else set()
+        )
+        self.week_rise_focus_codes: set[str] = (
+            owner.week_rise_focus_codes
+            if owner is not None and hasattr(owner, "week_rise_focus_codes")
             else set()
         )
 
@@ -3356,7 +3391,8 @@ class WeekRisePanel(QObject):
         view.setModel(self.model)
         view_flow.setModel(self.model_flow)
         view.setItemDelegate(
-            WeekRiseFocusDelegate(view, self.focused_codes))
+            WeekRiseFocusDelegate(view, self.focused_codes,
+                                  self.week_rise_focus_codes))
 
         view.selectionModel().currentRowChanged.connect(self._on_current_changed)
 
