@@ -127,7 +127,7 @@
       </rect>
      </property>
      <property name="currentIndex">
-      <number>2</number>
+      <number>3</number>
      </property>
      <widget class="QWidget" name="m_tabRise2LimitRecentDays">
       <attribute name="title">
@@ -200,6 +200,31 @@
          <y>3</y>
          <width>371</width>
          <height>620</height>
+        </rect>
+       </property>
+      </widget>
+     </widget>
+     <widget class="QWidget" name="m_tabRise2LimitInspect">
+      <attribute name="title">
+       <string>Rise2Limit Inspect</string>
+      </attribute>
+      <widget class="QTableView" name="m_tableViewRise2LimitInspect">
+       <property name="geometry">
+        <rect>
+         <x>1</x>
+         <y>2</y>
+         <width>371</width>
+         <height>620</height>
+        </rect>
+       </property>
+      </widget>
+      <widget class="QTableView" name="m_tableViewRise2LimitInspectStockFundFlow">
+       <property name="geometry">
+        <rect>
+         <x>380</x>
+         <y>1</y>
+         <width>691</width>
+         <height>621</height>
         </rect>
        </property>
       </widget>

@@ -150,6 +150,15 @@ RISE_STUDY_DAYS_DEFAULT = 30
 RISE_STUDY_DAYS_MIN = 1
 RISE_STUDY_DAYS_MAX = 250
 
+# Rise2Limit Inspect（最近 4 个交易日仅出现一次涨停）
+RISE_INSPECT_PAGE_NAME = "m_tabRise2LimitInspect"
+RISE_INSPECT_VIEW_NAME = "m_tableViewRise2LimitInspect"
+RISE_INSPECT_FLOW_VIEW_NAME = "m_tableViewRise2LimitInspectStockFundFlow"
+RISE_INSPECT_TITLE = "Rise2Limit Inspect"
+RISE_INSPECT_DAYS = 4
+RISE_INSPECT_FLOW_PERCENT_KEY = "Rise2LimitInspectFundFlowPercent"
+RISE_INSPECT_FLOW_PERCENT_DEFAULT = 100.0
+
 # Drop 2 Limit 的天数从 Settings 读取
 LIMIT_DAYS_KEY = "Drop2LimitDays"
 LIMIT_DAYS_DEFAULT = 5
@@ -4821,6 +4830,361 @@ ORDER BY a."TradeDate" DESC, a."StockCode", b."TradeDate";
             QApplication.clipboard().setText(code)
 
 
+# ------------------------- Rise2Limit Inspect 面板 -------------------------
+class RiseInspectPanel(QObject):
+    """最近 4 个交易日内出现过 1 次涨停、且之后没有第二次涨停的股票。"""
+
+    HEADERS = ["行号", "股票代码", "股票名称", MV_TITLE,
+               "涨停日", "涨停价", "涨幅(%)", "涨停后交易日数"]
+    FLOW_HEADERS = ["交易日", "收盘价", "涨幅(%)",
+                    "主力资金流入XQ(万元)", "主力资金流入DC(万元)",
+                    "主力资金流入THS(万元)"]
+    FLOW_DAYS = 40
+    COL_CODE, COL_NAME = 1, 2
+
+    SQL = """
+WITH cal AS (
+    SELECT "TradeDate",
+           ROW_NUMBER() OVER (ORDER BY "TradeDate") AS dno
+    FROM (SELECT DISTINCT "TradeDate" FROM "IndividualFundFlow_DC"
+          WHERE "TradeDate" <= ?)
+),
+lu AS (
+    SELECT f."StockCode" AS "StockCode",
+           f."StockName" AS "StockName",
+           f."TradeDate" AS "TradeDate",
+           f."Price"     AS "Price",
+           f."Rise"      AS "Rise",
+           f."MV"        AS "MV",
+           f."FundFlow_MainForce" AS "FundFlow_MainForce",
+           c.dno         AS dno
+    FROM "IndividualFundFlow_DC" f
+    JOIN cal c ON c."TradeDate" = f."TradeDate"
+    WHERE f."Rise" >= 9.8
+      AND f."TradeDate" >= ?
+),
+one AS (
+    SELECT "StockCode" FROM lu
+    GROUP BY "StockCode"
+    HAVING COUNT(*) = 1
+),
+inspect AS (
+    SELECT l."StockCode" AS "StockCode",
+           l."StockName" AS "StockName",
+           l."MV"        AS "MV",
+           l."TradeDate" AS "Date1",
+           l."Price"     AS "Price",
+           l."Rise"      AS "Rise",
+           l.dno         AS dno,
+           l."FundFlow_MainForce" AS "LimitFlow",
+           (SELECT SUM(g."FundFlow_MainForce")
+              FROM "IndividualFundFlow_DC" g
+             WHERE g."StockCode" = l."StockCode"
+               AND g."TradeDate" >= l."TradeDate"
+               AND g."TradeDate" <= (SELECT MAX("TradeDate") FROM cal)
+           ) AS "SumFlow"
+    FROM lu l
+    JOIN one o ON o."StockCode" = l."StockCode"
+    WHERE l."TradeDate" < (SELECT MAX("TradeDate") FROM cal)
+      AND l."FundFlow_MainForce" > 0
+)
+SELECT "StockCode" AS "StockCode",
+       "StockName" AS "StockName",
+       "MV"        AS "MV",
+       "Date1"     AS "Date1",
+       "Price"     AS "Price",
+       "Rise"      AS "Rise",
+       (SELECT MAX(dno) FROM cal) - dno AS "DaysAfter"
+FROM inspect
+WHERE "SumFlow" > "LimitFlow" * ? / 100.0
+ORDER BY "Date1" DESC, "StockCode";
+"""
+
+    def __init__(self, view: QTableView, view_flow: QTableView,
+                 db: QSqlDatabase, owner: "Widget" = None):
+        super().__init__(view)
+        self.view = view
+        self.view_flow = view_flow
+        self.db = db
+        self.owner = owner
+        self.current_day = ""
+        self.cutoff = ""
+        self.flow_cutoff = None
+
+        self.rise_focus_codes: set[str] = (
+            owner.rise_focus_codes
+            if owner is not None and hasattr(owner, "rise_focus_codes")
+            else set()
+        )
+
+        self.model = QStandardItemModel(0, len(self.HEADERS), self)
+        self.model.setHorizontalHeaderLabels(self.HEADERS)
+        self.model_flow = QStandardItemModel(0, len(self.FLOW_HEADERS), self)
+        self.model_flow.setHorizontalHeaderLabels(self.FLOW_HEADERS)
+
+        apply_table_style(view)
+        apply_table_style(view_flow)
+        view.setModel(self.model)
+        view_flow.setModel(self.model_flow)
+        view.setItemDelegate(
+            RiseFocusRowDelegate(view, self.rise_focus_codes))
+
+        view.selectionModel().currentRowChanged.connect(self._on_current_changed)
+
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        view.customContextMenuRequested.connect(self._show_context_menu)
+
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.setInterval(60)
+        self._fit_timer.timeout.connect(self._refit)
+        view.installEventFilter(self)
+        view_flow.installEventFilter(self)
+
+        self.load()
+
+    @staticmethod
+    def _num(value, digits: int = 2):
+        try:
+            return None if value is None else round(float(value), digits)
+        except (TypeError, ValueError):
+            return None
+
+    def _resolve_flow_percent(self) -> float:
+        raw = _read_setting(self.db, RISE_INSPECT_FLOW_PERCENT_KEY)
+        try:
+            value = (float(raw) if raw is not None
+                     else float(RISE_INSPECT_FLOW_PERCENT_DEFAULT))
+        except (TypeError, ValueError):
+            value = float(RISE_INSPECT_FLOW_PERCENT_DEFAULT)
+        return value
+
+    def load(self):
+        self.current_day = ""
+        self.cutoff = ""
+        self.model.removeRows(0, self.model.rowCount())
+        self.model_flow.removeRows(0, self.model_flow.rowCount())
+
+        today = QDate.currentDate().toString(Qt.DateFormat.ISODate)
+        try:
+            days = _query_bound(
+                self.db,
+                'SELECT DISTINCT "TradeDate" FROM "IndividualFundFlow_DC" '
+                'WHERE "TradeDate" <= ? ORDER BY "TradeDate" DESC LIMIT ?',
+                [today, int(RISE_INSPECT_DAYS)])
+        except Exception as exc:
+            self.view.setToolTip(f"读取交易日失败：{exc}")
+            self._refit()
+            return
+
+        if not days:
+            self.view.setToolTip("IndividualFundFlow_DC 表为空")
+            self._refit()
+            return
+
+        self.current_day = str(days[0][0])[:10]
+        self.cutoff = str(days[-1][0])[:10]
+
+        # 右侧资金流：最近 FLOW_DAYS 个交易日（截至当前交易日）
+        try:
+            flow_days = _query_bound(
+                self.db,
+                'SELECT DISTINCT "TradeDate" FROM "IndividualFundFlow_DC" '
+                'WHERE "TradeDate" <= ? ORDER BY "TradeDate" DESC LIMIT ?',
+                [today, int(self.FLOW_DAYS)])
+            self.flow_cutoff = (str(flow_days[-1][0])[:10]
+                                if flow_days else self.cutoff)
+        except Exception:
+            self.flow_cutoff = self.cutoff
+
+        flow_percent = self._resolve_flow_percent()
+        try:
+            rows = _query_bound(
+                self.db, self.SQL,
+                [today, self.cutoff, float(flow_percent)])
+        except Exception as exc:
+            self.view.setToolTip(f"查询失败：{exc}")
+            self._refit()
+            return
+
+        shown = 0
+        for r in rows:
+            code = r[0]
+            if _is_bj_code(code):
+                continue
+            shown += 1
+            name = r[1] or ""
+            mv = r[2]
+            date1 = str(r[3])[:10] if r[3] is not None else ""
+            try:
+                days_after = None if r[6] is None else int(r[6])
+            except (TypeError, ValueError):
+                days_after = None
+
+            values = (shown,
+                      "" if code is None else str(code),
+                      str(name),
+                      _clean_mv(mv),
+                      date1,
+                      self._num(r[4]),
+                      self._num(r[5]),
+                      days_after)
+            self.model.appendRow(self._make_items(values))
+
+        self._refit()
+        self.view.setToolTip(
+            f"当前交易日 {self.current_day}，最近 {len(days)} 个交易日"
+            f"（{self.cutoff} 起）：仅出现 1 次涨停、其后没有第二次涨停，"
+            f"且当前交易日不是涨停，共 {shown} 只（已剔除北交所）；"
+            f"涨停日资金流 > 0，且涨停日至当前交易日资金流合计 > "
+            f"涨停日资金流 × {flow_percent:g}%"
+            f"（Settings.{RISE_INSPECT_FLOW_PERCENT_KEY}）；"
+            f"右侧显示选中股票最近 {self.FLOW_DAYS} 个交易日"
+            f"资金流（XQ / DC / THS）；左表浅绿底 = 已在 Rise2LimitFocusStock")
+
+        if self.model.rowCount() > 0:
+            self.view.setCurrentIndex(self.model.index(0, 0))
+            self.view.selectRow(0)
+        else:
+            self._render_flow([])
+
+    @staticmethod
+    def _make_items(values) -> list[QStandardItem]:
+        items = []
+        for value in values:
+            item = QStandardItem()
+            if value is not None and value != "":
+                item.setData(value, Qt.ItemDataRole.DisplayRole)
+            item.setEditable(False)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            items.append(item)
+        return items
+
+    def _refit(self):
+        if self.model.columnCount() > 0:
+            fit_view_to_width(self.view, min_col=64, max_col=200, reserve=18)
+
+        for col in range(self.model.columnCount()):
+            title = str(self.model.headerData(
+                col, Qt.Orientation.Horizontal) or "")
+            if title == ROW_NO_TITLE:
+                self.view.setColumnWidth(col, 52)
+                break
+
+        if self.model_flow.columnCount() > 0:
+            fit_view_to_width(self.view_flow, min_col=64, max_col=230,
+                              reserve=18)
+
+    def eventFilter(self, obj, event):
+        if obj in (self.view, self.view_flow) and event.type() == QEvent.Type.Resize:
+            self._fit_timer.start()
+        return super().eventFilter(obj, event)
+
+    # ---------- 右侧资金流 ----------
+    def _on_current_changed(self, current, previous):
+        if not current.isValid():
+            self._render_flow([])
+            return
+        code = self.model.index(current.row(), self.COL_CODE).data()
+        self._load_flow("" if code is None else str(code))
+
+    def _load_flow(self, code: str):
+        if not code or not self.flow_cutoff:
+            self._render_flow([])
+            return
+
+        cutoff = str(self.flow_cutoff)[:10]
+        try:
+            sources = _load_flow_sources(self.db, code)
+        except Exception as exc:
+            self._render_flow([])
+            self.view_flow.setToolTip(f"查询资金流失败：{exc}")
+            return
+
+        for table in sources:
+            sources[table] = [r for r in sources[table]
+                              if str(r[0])[:10] >= cutoff]
+
+        merged, counts, _matched = _merge_flows(sources, code)
+        rows = [(m[0], m[3], m[4], m[5], m[6], m[7]) for m in merged]
+        self._render_flow(rows)
+        self.view_flow.setToolTip(
+            f"{code} 最近 {self.FLOW_DAYS} 个交易日（{cutoff} 起）资金流："
+            f"{len(rows)} 行（XQ {counts['XQ']} / DC {counts['DC']} / THS {counts['THS']}）")
+
+    def _render_flow(self, rows: list[tuple]):
+        self.model_flow.removeRows(0, self.model_flow.rowCount())
+        for values in rows:
+            items = []
+            for value in values:
+                item = QStandardItem()
+                if value is not None:
+                    item.setData(value, Qt.ItemDataRole.DisplayRole)
+                item.setEditable(False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                items.append(item)
+            self.model_flow.appendRow(items)
+
+        self.view_flow.viewport().update()
+        self._refit()
+
+    def _row_code_name(self, row: int):
+        model = self.model
+        if row < 0 or model.columnCount() == 0:
+            return "", ""
+        code = model.index(row, self.COL_CODE).data()
+        name = model.index(row, self.COL_NAME).data() or ""
+        return ("" if code is None else str(code)), ("" if name is None else str(name))
+
+    def _show_context_menu(self, pos):
+        index = self.view.indexAt(pos)
+        if not index.isValid():
+            return
+
+        code, name = self._row_code_name(index.row())
+        if not code:
+            return
+
+        self.view.selectRow(index.row())
+        owner = self.owner
+
+        menu = QMenu(self.view)
+
+        act_flow = menu.addAction("查看资金流向（XQ / DC / THS）")
+        act_flow.setData("flow")
+        act_flow.setEnabled(owner is not None)
+
+        act_history = menu.addAction("查看实时历史流向")
+        act_history.setData("history")
+        act_history.setEnabled(owner is not None)
+
+        menu.addSeparator()
+
+        already = owner is not None and owner.is_rise_focused(code)
+        act_focus = menu.addAction(
+            "已在 Rise2LimitFocusStock 中" if already else "Add Rise2Limit Focus")
+        act_focus.setData("rise_focus")
+        act_focus.setEnabled(not already and owner is not None)
+
+        act_copy = menu.addAction("复制股票代码")
+        act_copy.setData("copy")
+
+        chosen = menu.exec(self.view.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+
+        action = chosen.data()
+        if action == "flow" and owner is not None:
+            owner.show_stock_flow(code, name)
+        elif action == "history" and owner is not None:
+            owner.show_realtime_history(code, name)
+        elif action == "rise_focus" and owner is not None:
+            if owner.add_rise_focus(code, name):
+                self.view.viewport().update()
+        elif action == "copy":
+            QApplication.clipboard().setText(code)
+
+
 # ------------------------- 通用「关注名单 + 资金流」面板 -------------------------
 class SimpleFocusPanel(QObject):
     """左表：<TABLE> 内容；右表：选中股票最近 DAYS 个交易日资金流（XQ/DC/THS）。"""
@@ -6280,6 +6644,7 @@ class Widget(QWidget):
         self.ranking_panel: LimitRankingPanel | None = None
         self.rise_focus_panel: RiseLimitFocusPanel | None = None
         self.rise_study_panel: RiseCharacterizationPanel | None = None
+        self.rise_inspect_panel: RiseInspectPanel | None = None
         self.drop_focus_panel: DropLimitFocusPanel | None = None
         self.delta_panel: DeltaStrategyPanel | None = None
         self.delta_focus_panel: DeltaFocusPanel | None = None
@@ -6323,6 +6688,7 @@ class Widget(QWidget):
             self._setup_limit_tabs()
             self._setup_ranking_panel()
             self._setup_rise_study_tab()
+            self._setup_rise_inspect_tab()
             self._setup_rise_focus_tab()
             self._setup_drop_focus_tab()
             self._setup_delta_tab()
@@ -6598,6 +6964,8 @@ class Widget(QWidget):
             self.week_rise_focus_panel.view_focus.viewport().update()
         if self.rise_study_panel is not None:
             self.rise_study_panel.view.viewport().update()
+        if self.rise_inspect_panel is not None:
+            self.rise_inspect_panel.view.viewport().update()
 
     def _setup_finders(self):
         for table in self.tables:
@@ -6638,6 +7006,9 @@ class Widget(QWidget):
 
         if self.rise_study_panel is not None:
             self.finders.append(TableFinder(self.rise_study_panel.view, self))
+
+        if self.rise_inspect_panel is not None:
+            self.finders.append(TableFinder(self.rise_inspect_panel.view, self))
 
         shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self)
         shortcut.activated.connect(self._on_find_shortcut)
@@ -7276,6 +7647,65 @@ class Widget(QWidget):
     def refresh_rise_study_panel(self):
         if self.rise_study_panel is not None:
             self.rise_study_panel.load()
+
+    def _setup_rise_inspect_tab(self):
+        main = self.ui.m_tabWidgetMain
+        page = self._find_tab_page(main, LIMIT_TAB_UP, "m_tabRise2Limit")
+        if page is None:
+            return
+
+        inner = page.findChild(QTabWidget)
+        if inner is None:
+            inner = QTabWidget(page)
+            inner.setObjectName(RISE_LIMIT_INNER_OBJECT)
+            self._layout_of(page).addWidget(inner)
+
+        sub = inner.findChild(QWidget, RISE_INSPECT_PAGE_NAME)
+        if sub is None:
+            sub = QWidget()
+            sub.setObjectName(RISE_INSPECT_PAGE_NAME)
+            inner.addTab(sub, RISE_INSPECT_TITLE)
+
+        view = page.findChild(QTableView, RISE_INSPECT_VIEW_NAME)
+        if view is None:
+            for candidate in sub.findChildren(QTableView):
+                if candidate.objectName() == RISE_INSPECT_FLOW_VIEW_NAME:
+                    continue
+                view = candidate
+                break
+        if view is None:
+            view = QTableView(sub)
+            view.setObjectName(RISE_INSPECT_VIEW_NAME)
+
+        view_flow = page.findChild(QTableView, RISE_INSPECT_FLOW_VIEW_NAME)
+        if view_flow is None:
+            view_flow = QTableView(sub)
+            view_flow.setObjectName(RISE_INSPECT_FLOW_VIEW_NAME)
+
+        layout = self._layout_of(sub)
+        splitter = sub.findChild(QSplitter)
+        if splitter is None:
+            splitter = QSplitter(Qt.Orientation.Horizontal, sub)
+            layout.addWidget(splitter)
+
+        for item in (view, view_flow):
+            if splitter.indexOf(item) < 0:
+                splitter.addWidget(item)
+
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 9)
+        splitter.setStretchFactor(1, 11)
+        splitter.setSizes([590, 720])
+
+        view.setMinimumWidth(320)
+        view_flow.setMinimumWidth(520)
+
+        self.rise_inspect_panel = RiseInspectPanel(
+            view, view_flow, self.db, self)
+
+    def refresh_rise_inspect_panel(self):
+        if self.rise_inspect_panel is not None:
+            self.rise_inspect_panel.load()
 
     def _setup_ranking_panel(self):
         main = self.ui.m_tabWidgetMain
@@ -8347,6 +8777,7 @@ class Widget(QWidget):
         self.refresh_week_rise_panel()
         self.refresh_week_rise_focus_panel()
         self.refresh_rise_study_panel()
+        self.refresh_rise_inspect_panel()
         for finder in self.finders:
             finder.refresh()
 
