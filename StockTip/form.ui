@@ -23,7 +23,7 @@
     </rect>
    </property>
    <property name="currentIndex">
-    <number>3</number>
+    <number>1</number>
    </property>
    <widget class="QWidget" name="m_tabIndividualFundFlow">
     <attribute name="title">
@@ -175,6 +175,31 @@
          <y>0</y>
          <width>701</width>
          <height>621</height>
+        </rect>
+       </property>
+      </widget>
+     </widget>
+     <widget class="QWidget" name="m_tabRise2LimitCharacterizationStudy">
+      <attribute name="title">
+       <string>Rise2Limit Characterization Study</string>
+      </attribute>
+      <widget class="QTableView" name="m_tableViewRise2LimitStudyStockFundFlow">
+       <property name="geometry">
+        <rect>
+         <x>380</x>
+         <y>2</y>
+         <width>691</width>
+         <height>621</height>
+        </rect>
+       </property>
+      </widget>
+      <widget class="QTableView" name="m_tableViewRise2LimitStudy">
+       <property name="geometry">
+        <rect>
+         <x>1</x>
+         <y>3</y>
+         <width>371</width>
+         <height>620</height>
         </rect>
        </property>
       </widget>
