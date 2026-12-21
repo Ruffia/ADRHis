@@ -2159,6 +2159,40 @@ class RiseStudyFlowDelegate(ThresholdColorDelegate):
         option.palette.setColor(QPalette.ColorRole.Text, fg)
 
 
+class VipRowDelegate(ThresholdColorDelegate):
+    """Rise2Limit Inspect 表：已在 VIP 表中 → 整行浅蓝底。"""
+
+    VIP_BG = QColor("#BBDEFB")
+    VIP_FG = QColor("#0D47A1")
+
+    def __init__(self, parent=None, vip_codes: set[str] | None = None):
+        super().__init__(parent)
+        self.vip_codes = vip_codes if vip_codes is not None else set()
+
+    def _is_vip_row(self, index) -> bool:
+        if not self.vip_codes:
+            return False
+        model = index.model()
+        col = self._code_column(model)
+        if col < 0:
+            return False
+        value = model.index(index.row(), col).data()
+        if value is None:
+            return False
+        return _code_core(value) in self.vip_codes
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+
+        if option.state & QStyle.StateFlag.State_Selected:
+            return
+        if not self._is_vip_row(index):
+            return
+
+        option.backgroundBrush = QBrush(self.VIP_BG)
+        option.palette.setColor(QPalette.ColorRole.Text, self.VIP_FG)
+
+
 class WeekRiseFocusDelegate(ThresholdColorDelegate):
     """Week Rise 表：
     已在 FocusStock 中 → 整行浅绿底；
@@ -4911,9 +4945,9 @@ ORDER BY "Date1" DESC, "StockCode";
         self.cutoff = ""
         self.flow_cutoff = None
 
-        self.rise_focus_codes: set[str] = (
-            owner.rise_focus_codes
-            if owner is not None and hasattr(owner, "rise_focus_codes")
+        self.vip_codes: set[str] = (
+            owner.vip_codes
+            if owner is not None and hasattr(owner, "vip_codes")
             else set()
         )
 
@@ -4926,8 +4960,7 @@ ORDER BY "Date1" DESC, "StockCode";
         apply_table_style(view_flow)
         view.setModel(self.model)
         view_flow.setModel(self.model_flow)
-        view.setItemDelegate(
-            RiseFocusRowDelegate(view, self.rise_focus_codes))
+        view.setItemDelegate(VipRowDelegate(view, self.vip_codes))
 
         view.selectionModel().currentRowChanged.connect(self._on_current_changed)
 
@@ -5040,7 +5073,7 @@ ORDER BY "Date1" DESC, "StockCode";
             f"涨停日资金流 × {flow_percent:g}%"
             f"（Settings.{RISE_INSPECT_FLOW_PERCENT_KEY}）；"
             f"右侧显示选中股票最近 {self.FLOW_DAYS} 个交易日"
-            f"资金流（XQ / DC / THS）；左表浅绿底 = 已在 Rise2LimitFocusStock")
+            f"资金流（XQ / DC / THS）；左表浅蓝底 = 已在 VIP 表")
 
         if self.model.rowCount() > 0:
             self.view.setCurrentIndex(self.model.index(0, 0))
@@ -5160,11 +5193,11 @@ ORDER BY "Date1" DESC, "StockCode";
 
         menu.addSeparator()
 
-        already = owner is not None and owner.is_rise_focused(code)
-        act_focus = menu.addAction(
-            "已在 Rise2LimitFocusStock 中" if already else "Add Rise2Limit Focus")
-        act_focus.setData("rise_focus")
-        act_focus.setEnabled(not already and owner is not None)
+        in_vip = (owner is not None
+                  and _code_core(code) in getattr(owner, "vip_codes", set()))
+        act_vip = menu.addAction("已在 VIP 中" if in_vip else "Add to VIP")
+        act_vip.setData("add_vip")
+        act_vip.setEnabled(not in_vip and owner is not None)
 
         act_copy = menu.addAction("复制股票代码")
         act_copy.setData("copy")
@@ -5178,9 +5211,8 @@ ORDER BY "Date1" DESC, "StockCode";
             owner.show_stock_flow(code, name)
         elif action == "history" and owner is not None:
             owner.show_realtime_history(code, name)
-        elif action == "rise_focus" and owner is not None:
-            if owner.add_rise_focus(code, name):
-                self.view.viewport().update()
+        elif action == "add_vip" and owner is not None:
+            owner.add_to_vip(code, name)
         elif action == "copy":
             QApplication.clipboard().setText(code)
 
