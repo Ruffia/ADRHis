@@ -8814,6 +8814,16 @@ class Widget(QWidget):
             finder.refresh()
 
     def closeEvent(self, event):
+        answer = QMessageBox.question(
+            self, "退出确认",
+            "确定要退出 StockTip 吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            event.ignore()
+            return
+
         if self.write_db is not None:
             self.write_db.close()
             self.write_db = None
